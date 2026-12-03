@@ -1,0 +1,14 @@
+[Unit]
+Description=Watch the Plymouth theme setting and rebuild the boot image when it changes (Maze)
+
+[Path]
+# KDE's Boot Splash Screen module and plymouth-set-default-theme both write
+# this file. The directory is watched too because KConfig saves by writing a
+# temporary file and renaming it over the old one; the service compares the
+# theme with the one the boot image was built with, so extra triggers are free.
+PathChanged=/etc/plymouth/plymouthd.conf
+PathChanged=/etc/plymouth
+Unit=maze-splash-sync.service
+
+[Install]
+WantedBy=paths.target

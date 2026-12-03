@@ -34,7 +34,7 @@ _OLD_UNITS="maze-sb-resign.service maze-sb-resign.path"
 
 # Everything the preset enables. Kept separate from _OLD_UNITS, which is only
 # about the /etc copies an old installer left behind.
-_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer"
+_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path"
 
 _SHIM_MARK="# maze-secureboot-compat-shim"
 
@@ -107,7 +107,7 @@ _enable_units() {
     # even with the flag raised. The whole point is protection that works NOW,
     # right after the upgrade that might have broken something.
     if [ -d /run/systemd/system ]; then
-        systemctl start maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer \
+        systemctl start maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path \
             >/dev/null 2>&1 || true
     fi
 }
@@ -199,7 +199,22 @@ _clear_nvpcr_failures() {
         'systemd-pcrlogin@*.service' >/dev/null 2>&1 || true
 }
 
+# maze-splash-sync rebuilds the UKI when the Plymouth theme setting changes, and
+# skips the rebuild when the theme matches the one recorded here. Record the
+# theme the machine has now (the boot image was built with it), so the first
+# unrelated edit to /etc/plymouth does not cost a needless rebuild. Never
+# overwrites an existing record.
+_init_splash_stamp() {
+    _s=/var/lib/maze-secureboot/splash-theme
+    [ -e "$_s" ] && return 0
+    command -v plymouth-set-default-theme >/dev/null 2>&1 || return 0
+    _t="$(plymouth-set-default-theme 2>/dev/null || true)"
+    [ -n "$_t" ] || return 0
+    mkdir -p /var/lib/maze-secureboot && printf '%s\n' "$_t" > "$_s"
+}
+
 post_install() {
+    _init_splash_stamp
     _migrate
     _enable_units
     _clear_nvpcr_failures
@@ -231,6 +246,7 @@ post_install() {
 }
 
 post_upgrade() {
+    _init_splash_stamp
     # Still run the migration: it is idempotent, and it also covers a machine
     # that had this package but was later re-touched by an old installer.
     _migrate

@@ -1,0 +1,13 @@
+[Unit]
+Description=Put the selected boot splash into the Unified Kernel Image (Maze)
+After=local-fs.target
+ConditionPathExists=/usr/bin/plymouth-set-default-theme
+
+[Service]
+Type=oneshot
+# Same deferral as maze-sb-resign.service: if pacman is mid-transaction, the
+# signer waits for it to finish and signs its final state.
+Environment=MAZE_SB_SIGN_DEFER=1
+ExecStart=/usr/lib/maze-secureboot/splash-sync
+Nice=10
+IOSchedulingClass=idle

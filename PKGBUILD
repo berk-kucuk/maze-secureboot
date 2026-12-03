@@ -41,8 +41,8 @@
 # /usr/local/bin paths so nothing that still references them can break.
 
 pkgname=maze-secureboot
-pkgver=2.1.0
-pkgrel=2
+pkgver=2.2.0
+pkgrel=1
 pkgdesc="Maze Linux Secure Boot chain — UKI rebuild, MOK signing, and a boot-chain check that blocks unsafe reboots"
 arch=('any')
 url="https://mazelinux.berkkucukk.com.tr"
@@ -115,6 +115,7 @@ package() {
             "${pkgdir}"/usr/bin/maze-boot-entries \
             "${pkgdir}"/usr/lib/maze-secureboot/mkinitcpio-hooks \
             "${pkgdir}"/usr/lib/maze-secureboot/kernel-install-add \
+            "${pkgdir}"/usr/lib/maze-secureboot/splash-sync \
             "${pkgdir}"/usr/lib/kernel/install.d/85-maze-sb-trust.install \
             "${pkgdir}"/usr/lib/kernel/install.d/95-maze-sb-sign.install \
             "${pkgdir}"/usr/lib/systemd/system-generators/maze-sulogin-generator
@@ -122,6 +123,7 @@ package() {
             "${pkgdir}"/usr/lib/systemd/system/maze-sb-resign.* \
             "${pkgdir}"/usr/lib/systemd/system/maze-boot-guard.* \
             "${pkgdir}"/usr/lib/systemd/system/maze-boot-check.* \
+            "${pkgdir}"/usr/lib/systemd/system/maze-splash-sync.* \
             "${pkgdir}"/usr/lib/systemd/system/systemd-boot-update.service.d/*.conf \
             "${pkgdir}"/usr/lib/systemd/system/systemd-tpm2-setup-early.service.d/*.conf \
             "${pkgdir}"/usr/lib/systemd/system/systemd-pcrproduct.service.d/*.conf \
