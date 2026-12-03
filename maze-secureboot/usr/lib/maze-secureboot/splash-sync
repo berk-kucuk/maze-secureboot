@@ -1,5 +1,6 @@
 #!/bin/sh
-# Managed by Maze Linux (maze-secureboot). Started by maze-splash-sync.path.
+# Managed by Maze Linux (maze-secureboot). Started by maze-splash-sync.path when
+# the setting changes, and once at every boot (maze-splash-sync.service).
 #
 # Puts the boot splash the user picked into the Unified Kernel Image.
 #
@@ -18,7 +19,21 @@
 # re-signs the UKI with maze-initramfs-rebuild, once per actual theme change:
 # the theme the current UKI was built with is recorded in $STAMP, and any other
 # edit to /etc/plymouth (or a repeat of the same choice) costs nothing.
+#
+# A rebuild takes a minute or so, and people pick a splash and restart right
+# away. Killed half way, the old image would stay and nothing would retry,
+# because the setting does not change again (that is what happened on the first
+# test machine, 2026-12-03). So:
+#   * on SIGTERM (shutdown or reboot) a running rebuild is finished, not
+#     abandoned; the unit's KillMode=mixed sends the signal to this script only
+#     and TimeoutStopSec gives it time, so the machine waits with
+#     "A stop job is running..." and only then powers off;
+#   * every boot runs this once more, so anything still left over (a power cut,
+#     a forced power-off) is redone in the background after the next start.
 set -u
+
+stopping=0
+trap 'stopping=1; echo "maze-splash-sync: shutdown requested, finishing the boot image first"' TERM INT HUP
 
 SELF=maze-splash-sync
 STAMP=/var/lib/maze-secureboot/splash-theme
@@ -57,6 +72,11 @@ while :; do
         # text-mode boot; leave the current image alone and say why.
         echo "$SELF: theme '$want' is not installed ($THEMES/$want); boot image left as it is" >&2
         exit 1
+    fi
+    if [ "$stopping" -eq 1 ]; then
+        # Shutting down and nothing was in progress: leave it to the next boot.
+        echo "$SELF: shutting down; boot splash '$want' will be built after the next start"
+        exit 0
     fi
     rounds=$((rounds + 1))
     if [ "$rounds" -gt 3 ]; then

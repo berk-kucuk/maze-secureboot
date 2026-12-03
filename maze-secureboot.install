@@ -34,7 +34,7 @@ _OLD_UNITS="maze-sb-resign.service maze-sb-resign.path"
 
 # Everything the preset enables. Kept separate from _OLD_UNITS, which is only
 # about the /etc copies an old installer left behind.
-_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path"
+_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path maze-splash-sync.service"
 
 _SHIM_MARK="# maze-secureboot-compat-shim"
 

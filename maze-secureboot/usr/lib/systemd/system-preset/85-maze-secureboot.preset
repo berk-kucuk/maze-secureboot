@@ -9,3 +9,4 @@ enable maze-sb-resign.service
 enable maze-boot-guard.path
 enable maze-boot-check.timer
 enable maze-splash-sync.path
+enable maze-splash-sync.service

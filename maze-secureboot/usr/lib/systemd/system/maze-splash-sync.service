@@ -4,10 +4,23 @@ After=local-fs.target
 ConditionPathExists=/usr/bin/plymouth-set-default-theme
 
 [Service]
-Type=oneshot
+# Started by maze-splash-sync.path when the theme setting changes, and once at
+# boot (see [Install]) to redo a rebuild a shutdown or power cut interrupted.
+# Type=exec, not oneshot: started from multi-user.target it must not hold up the
+# boot; the rebuild, when one is needed at all, runs in the background.
+Type=exec
+ExecStart=/usr/lib/maze-secureboot/splash-sync
 # Same deferral as maze-sb-resign.service: if pacman is mid-transaction, the
 # signer waits for it to finish and signs its final state.
 Environment=MAZE_SB_SIGN_DEFER=1
-ExecStart=/usr/lib/maze-secureboot/splash-sync
 Nice=10
 IOSchedulingClass=idle
+# Never cut a rebuild off half way. On shutdown only the script gets SIGTERM; it
+# lets the running maze-initramfs-rebuild finish, and shutdown waits for it
+# ("A stop job is running..."). A rebuild takes about a minute; the limit is
+# there only so a hung one cannot keep the machine up for ever.
+KillMode=mixed
+TimeoutStopSec=10min
+
+[Install]
+WantedBy=multi-user.target
