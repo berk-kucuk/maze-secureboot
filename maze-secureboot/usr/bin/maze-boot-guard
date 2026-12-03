@@ -25,12 +25,13 @@ FLAG=/var/lib/maze/boot-unsafe
 # Nothing wrong: exit cleanly. The .path unit restarts us if the flag appears.
 [ -e "$FLAG" ] || exit 0
 
-reason="$(head -n 3 "$FLAG" 2>/dev/null | tr '\n' '; ')"
+# Up to three failure lines, joined as "A; B; C".
+reason="$(head -n 3 "$FLAG" 2>/dev/null | sed '/^[[:space:]]*$/d' | paste -sd ';' - | sed 's/;/; /g')"
 [ -n "$reason" ] || reason="the boot chain could not be verified"
 
 exec systemd-inhibit \
     --what=shutdown \
     --mode=block \
     --who="Maze boot guard" \
-    --why="This machine may not start up again. ${reason} To repair it, run 'sudo maze-boot-check --repair' in a terminal. You can still shut down anyway if you need to." \
+    --why="This machine may not start up again: ${reason}. To repair it, run 'sudo maze-boot-check --repair' in a terminal. You can still shut down anyway if you need to." \
     sh -c 'while [ -e '"$FLAG"' ]; do sleep 5; done'

@@ -67,8 +67,12 @@ done
 
 if [ -z "$ESP" ]; then
     ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-    [ -n "${ESP:-}" ] && [ -d "$ESP" ] || ESP=/efi
-    [ -d "$ESP" ] || ESP=/boot
+    if [ -z "${ESP:-}" ] || [ ! -d "$ESP/EFI" ]; then
+        ESP=""
+        for _c in /efi /boot /boot/efi; do
+            if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
+        done
+    fi
 fi
 [ -d "$ESP/EFI" ] || die "no EFI directory under '$ESP' (pass the ESP mount point as the 2nd argument)"
 

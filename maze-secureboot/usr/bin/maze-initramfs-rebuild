@@ -91,8 +91,12 @@ fi
 # effect if it survived into THIS binary, and under Secure Boot there is no boot
 # menu to check it from — the cmdline is baked in and signed.
 ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-[ -n "${ESP:-}" ] && [ -d "$ESP" ] || ESP=/efi
-[ -d "$ESP" ] || ESP=/boot
+if [ -z "${ESP:-}" ] || [ ! -d "$ESP/EFI" ]; then
+    ESP=/boot
+    for _c in /efi /boot /boot/efi; do
+        if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
+    done
+fi
 BOOTX="$ESP/EFI/BOOT/grubx64.efi"
 if [ -f "$BOOTX" ] && command -v objcopy >/dev/null 2>&1; then
     # .cmdline is stored NUL-padded; strip the padding so it prints as one line.

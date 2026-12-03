@@ -59,7 +59,11 @@ decide() {
     esac
     for _c in /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; do
         [ -r "$_c" ] || continue
-        if grep -qE '^[[:space:]]*FILES=\([^)]*crypto_keyfile' "$_c" 2>/dev/null; then
+        # Any non-comment mention, not just a one-line FILES=(...): a
+        # multi-line array or FILES+=(...) carries the keyfile just the same,
+        # and a false "on" here means a password-less root shell. Erring the
+        # other way only asks for the root password.
+        if grep -qE '^[^#]*crypto_keyfile' "$_c" 2>/dev/null; then
             echo "off the initramfs carries /crypto_keyfile.bin ($_c), so root unlocks without a passphrase"
             return
         fi

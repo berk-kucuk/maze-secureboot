@@ -410,10 +410,12 @@ if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -
     if [ "${_iso_n:-0}" -gt 0 ] || [ "${_mk_n:-0}" -gt 1 ]; then
         _what=""
         [ "${_iso_n:-0}" -gt 0 ] && _what="the Maze live-ISO key"
-        [ "${_mk_n:-0}" -gt 1 ] && _what="${_what:+$_what and }$((_mk_n - 1)) machine key(s) of earlier installs"
+        [ "${_mk_n:-0}" -gt 1 ] && _what="${_what:+$_what and }$((_mk_n - 1)) other Maze machine key(s)"
+        # Another machine key may belong to an earlier install — or to a second
+        # Maze installation on this computer that still needs it to boot.
         note "Secure Boot still trusts $_what" \
-             "This system boots with its own key only. Review and remove them with:" \
-             "sudo maze-sb-mok-cleanup   (then --apply; confirm in MokManager on the next boot)"
+             "This system boots with its own key only. Review them with:" \
+             "sudo maze-sb-mok-cleanup   (other machine keys are removed only if you ask; see its --help)"
     fi
 fi
 
@@ -479,17 +481,36 @@ elif grep -q 'cryptdevice=\|rd.luks' "$CMDLINE_FILE" 2>/dev/null; then
     # then every /etc/mkinitcpio.conf.d/*.conf in order, the last assignment
     # winning. Reading only the main file passed a drop-in that replaces HOOKS
     # without `encrypt` — the live ISO's archiso.conf did exactly that once.
+    #
+    # The files are bash, and mkinitcpio SOURCES them — so read them the same
+    # way. A line-based sed only understood a one-line HOOKS=(...) and called
+    # a multi-line array, the HOOKS="..." string form or HOOKS+=(...) "no
+    # encrypt hook": a false alarm that held off shutdown. Sourcing them is
+    # what mkinitcpio itself does with these root-owned files, in a subshell,
+    # with a time limit. If the value still cannot be read, say so and move
+    # on — a check that cannot tell must not claim the machine is broken.
     _hooks="" _hooks_from=""
+    _mk_files=""
     for _c in /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; do
         [ -r "$_c" ] || continue
-        _h="$(sed -n 's/^[[:space:]]*HOOKS=[(]\(.*\)[)].*/\1/p' "$_c" 2>/dev/null | tail -n 1)"
-        [ -n "$_h" ] && { _hooks="$_h"; _hooks_from="$_c"; }
+        _mk_files="$_mk_files $_c"
+        grep -qE '^[[:space:]]*HOOKS\+?=' "$_c" 2>/dev/null && _hooks_from="$_c"
     done
+    if [ -n "$_mk_files" ] && command -v bash >/dev/null 2>&1; then
+        # shellcheck disable=SC2086,SC2016  # one argument per config file; the bash script is single-quoted on purpose
+        _hooks="$(timeout 10 bash -c '
+            set +eu
+            for _f in "$@"; do . "$_f" >/dev/null 2>&1 </dev/null; done
+            printf "%s " "${HOOKS[@]}"' maze-boot-check $_mk_files 2>/dev/null || true)"
+    fi
+    _hooks="$(printf '%s' "$_hooks" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
     # The two hooks read different parameters: `encrypt` wants cryptdevice=,
     # `sd-encrypt` wants rd.luks.*. The wrong pair asks for nothing at boot.
     _want=encrypt
     grep -q 'cryptdevice=' "$CMDLINE_FILE" 2>/dev/null || _want=sd-encrypt
     case " $_hooks " in
+        "  ")
+            skip "LUKS root: could not read HOOKS from the mkinitcpio configuration - encrypt hook not verified" ;;
         *" $_want "*)
             ok "LUKS root: the $_want hook is configured in the initramfs (${_hooks_from:-?})" ;;
         *" encrypt "*|*" sd-encrypt "*)
@@ -508,13 +529,25 @@ fi
 # --- 8) do the cmdline's devices actually exist? ----------------------------
 
 if [ -r "$CMDLINE_FILE" ]; then
+    # Only a UUID= or PARTUUID= that starts a value (root=UUID=…,
+    # cryptdevice=UUID=…:name, resume=PARTUUID=…). The old pattern also took the
+    # "UUID=" inside "PARTUUID=", looked a partition UUID up as a file-system
+    # UUID, never found it, and held off shutdown for a healthy machine.
+    # udev names both link directories in lower case.
     _missing=""
-    for _uuid in $(tr ' ' '\n' < "$CMDLINE_FILE" \
-                    | sed -n 's/.*UUID=\([0-9a-fA-F-]\{36\}\).*/\1/p' | sort -u); do
-        [ -e "/dev/disk/by-uuid/$_uuid" ] || _missing="$_missing $_uuid"
+    for _ref in $(tr '[:space:]' '\n' < "$CMDLINE_FILE" \
+                    | grep -oE '(^|[=:,])(PART)?UUID=[0-9a-fA-F-]+' \
+                    | sed 's/^[=:,]//' | tr '[:upper:]' '[:lower:]' | sort -u); do
+        case "$_ref" in
+            partuuid=*) _id="${_ref#partuuid=}"; _dir=/dev/disk/by-partuuid ;;
+            uuid=*)     _id="${_ref#uuid=}";     _dir=/dev/disk/by-uuid ;;
+            *) continue ;;
+        esac
+        [ -n "$_id" ] || continue
+        [ -e "$_dir/$_id" ] || _missing="$_missing ${_ref%%=*}=$_id"
     done
     if [ -n "$_missing" ]; then
-        bad "UUIDs in the cmdline do not exist on this machine:$_missing" \
+        bad "Devices named in the cmdline do not exist on this machine:$_missing" \
             "If a disk was replaced or reformatted, boot will not find the root." \
             "Fix /etc/kernel/cmdline, then: sudo maze-boot-check --repair"
     else

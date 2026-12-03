@@ -46,6 +46,43 @@ valid_kver() {
 
 file_sha256() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
+# Append "<sha256 of FILE> KVER" to the trust list (newest last). The caller
+# holds the signer lock. Returns non-zero, leaving the list as it was, on any
+# failure.
+trust_record() { # kver file
+    _ts="$(file_sha256 "$2")"
+    [ -n "$_ts" ] || return 1
+    # The key directory is root-only: the list says which images root's key
+    # will sign, so no one else may extend it.
+    ( umask 077; mkdir -p "$KEYDIR" ) || return 1
+    _tmp="$TRUST_DB.tmp.$$"
+    # umask in the subshell that opens the file, so the list is created 0600.
+    if ( umask 077; exec > "$_tmp"
+      # Keep at most the newest few entries per kernel: every kernel-install
+      # adds one (and signing it adds the signed bytes), and an image that was
+      # replaced by a newer build of the same kernel has no business being
+      # signed later.
+      if [ -r "$TRUST_DB" ]; then
+          _n=0
+          # Newest entries are at the bottom; walk them in reverse.
+          sed -n '1!G;h;$p' "$TRUST_DB" | while read -r _s _k _rest; do
+              [ -n "$_s" ] && [ -n "$_k" ] || continue
+              [ "$_s" = "$_ts" ] && continue
+              if [ "$_k" = "$1" ]; then
+                  _n=$((_n + 1))
+                  [ "$_n" -lt 4 ] || continue
+              fi
+              printf '%s %s\n' "$_s" "$_k"
+          done | sed -n '1!G;h;$p'
+      fi
+      printf '%s %s\n' "$_ts" "$1"
+    ) && mv -f "$_tmp" "$TRUST_DB"; then
+        return 0
+    fi
+    rm -f "$_tmp"
+    return 1
+}
+
 # `maze-sb-sign --trust KVER FILE` — called only by 85-maze-sb-trust.install.
 # Handled before the MOK key check on purpose: during installation the UKI is
 # built (Calamares' bootloader module) before the per-machine key exists, and
@@ -57,36 +94,13 @@ if [ "${1:-}" = "--trust" ]; then
         echo "maze-sb-sign: --trust needs a kernel version and an existing UKI" >&2
         exit 2
     fi
-    _ts="$(file_sha256 "$_tf")"
-    [ -n "$_ts" ] || { echo "maze-sb-sign: cannot hash $_tf" >&2; exit 1; }
     mkdir -p /run/lock
     exec 9>/run/lock/maze-sb-sign.lock
     flock 9
-    # The key directory is root-only: the list says which images root's key
-    # will sign, so no one else may extend it.
-    ( umask 077; mkdir -p "$KEYDIR" )
-    _tmp="$TRUST_DB.tmp.$$"
-    # umask in the subshell that opens the file, so the list is created 0600.
-    ( umask 077; exec > "$_tmp"
-      # Keep at most the newest few builds per kernel: every kernel-install
-      # adds one, and an image that was replaced by a newer build of the same
-      # kernel has no business being signed later.
-      if [ -r "$TRUST_DB" ]; then
-          _n=0
-          # Newest entries are at the bottom; walk them in reverse.
-          sed -n '1!G;h;$p' "$TRUST_DB" | while read -r _s _k _rest; do
-              [ -n "$_s" ] && [ -n "$_k" ] || continue
-              [ "$_s" = "$_ts" ] && continue
-              if [ "$_k" = "$_tk" ]; then
-                  _n=$((_n + 1))
-                  [ "$_n" -lt 3 ] || continue
-              fi
-              printf '%s %s\n' "$_s" "$_k"
-          done | sed -n '1!G;h;$p'
-      fi
-      printf '%s %s\n' "$_ts" "$_tk"
-    ) || { rm -f "$_tmp"; echo "maze-sb-sign: could not write $TRUST_DB" >&2; exit 1; }
-    mv -f "$_tmp" "$TRUST_DB"
+    if ! trust_record "$_tk" "$_tf"; then
+        echo "maze-sb-sign: could not record $_tf in $TRUST_DB" >&2
+        exit 1
+    fi
     echo "maze-sb-sign: trusted new UKI build for kernel $_tk"
     exit 0
 fi
@@ -201,13 +215,31 @@ for arg in "$@"; do
     esac
 done
 
+# Without bootctl's answer, a candidate must really be the ESP: a mounted vfat
+# file system first, else a directory that already holds EFI/. A bare /efi
+# directory on the root file system (left over, or an automount not triggered)
+# used to be taken as the ESP, and shim was then written onto the root disk
+# while the real ESP was never updated.
 if [ -z "$ESP" ]; then
     ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-    [ -n "${ESP:-}" ] && [ -d "$ESP" ] || ESP=/efi
-    [ -d "$ESP" ] || ESP=/boot
+    [ -n "${ESP:-}" ] && [ -d "$ESP" ] || ESP=""
 fi
-if [ ! -d "$ESP" ]; then
-    echo "maze-sb-sign: ESP path '$ESP' does not exist" >&2
+if [ -z "$ESP" ]; then
+    for _c in /efi /boot /boot/efi; do
+        [ -d "$_c" ] || continue
+        if [ "$(findmnt -no FSTYPE --mountpoint "$_c" 2>/dev/null || true)" = vfat ]; then
+            ESP="$_c"; break
+        fi
+    done
+fi
+if [ -z "$ESP" ]; then
+    for _c in /efi /boot /boot/efi; do
+        if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
+    done
+fi
+if [ -z "$ESP" ] || [ ! -d "$ESP" ]; then
+    echo "maze-sb-sign: no EFI system partition found (tried bootctl, /efi, /boot, /boot/efi);" >&2
+    echo "maze-sb-sign:   mount it, or pass its mount point: maze-sb-sign /boot" >&2
     exit 1
 fi
 
@@ -216,7 +248,13 @@ status_ok=1
 install_if_diff() {
     [ -f "$1" ] || return 0
     cmp -s "$1" "$2" 2>/dev/null && return 0
-    install -m644 "$1" "$2"
+    # Called at the top level under `set -e`: a failed copy (ESP full or
+    # read-only) must be reported, not end the run before the prune below
+    # that would free the space.
+    install -m644 "$1" "$2" 2>/dev/null && return 0
+    echo "maze-sb-sign: FAIL   could not copy ${1##*/} to $2 (ESP full or read-only?)" >&2
+    status_ok=0
+    return 0
 }
 
 sign_inplace() {
@@ -230,8 +268,8 @@ sign_inplace() {
     fi
     # stderr is captured and shown only on failure: "FAIL" alone does not say
     # whether the ESP is full, the key unreadable or the image malformed.
-    if _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$f.maze-signed" "$f" 2>&1 >/dev/null)"; then
-        mv -f "$f.maze-signed" "$f"
+    if _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$f.maze-signed" "$f" 2>&1 >/dev/null)" \
+       && mv -f "$f.maze-signed" "$f" 2>/dev/null; then
         echo "maze-sb-sign: SIGNED $f"
     else
         rm -f "$f.maze-signed"
@@ -314,6 +352,16 @@ sign_uki() {
         return 0
     fi
     sign_inplace "$_su_f"
+    # Record the SIGNED bytes as the newest build of this kernel too. Signing
+    # changes the file's hash, and kernel-install-add proves "the new UKI
+    # reached the ESP" by finding the newest recorded hash there; without this
+    # it could never find it on a machine with a MOK key. (A signed image is
+    # accepted on its signature anyway, so this widens nothing.)
+    if is_signed "$_su_f"; then
+        trust_record "$_su_k" "$_su_f" \
+            || echo "maze-sb-sign: WARNING - could not record the signed $_su_f in $TRUST_DB" >&2
+    fi
+    return 0
 }
 
 # Drop list entries for kernels that are gone: their images are pruned below
@@ -790,7 +838,18 @@ prune_stale_ukis() {
         [ -f "$_f" ] || continue
         [ "$_f" = "$UKI" ] && continue
         _b="${_f##*/}"; _b="${_b%.efi}"
-        _kv="${_b#*-}"
+        # The version the image carries says which kernel it is for. The file
+        # name only stands in when .uname cannot be read, and then with
+        # kernel-install's boot-counting suffix (+LEFT[-DONE]) removed — with
+        # /etc/kernel/tries every UKI is named <token>-<kver>+3-0.efi, and
+        # reading "<kver>+3-0" as the version deleted installed kernels' UKIs.
+        _kv=""
+        command -v objcopy >/dev/null 2>&1 && _kv="$(uki_uname "$_f" || true)"
+        if [ -z "$_kv" ]; then
+            _kv="$(printf '%s\n' "$_b" | sed -E 's/\+[0-9]+(-[0-9]+)?$//')"
+            _kv="${_kv#*-}"
+        fi
+        valid_kver "$_kv" || continue
         case "$_kv" in
             [0-9]*.[0-9]*) ;;
             *) continue ;;
@@ -925,11 +984,16 @@ elif [ -n "$UKI" ]; then
                 echo "maze-sb-sign: WARNING - could not keep a rollback copy (ESP full?); continuing" >&2
             fi
         fi
-        mv -f "$GRUB.maze-signed" "$GRUB"
-        printf '%s\n' "$TARGET_KVER" > "$GRUB.maze-kver" 2>/dev/null || true
-        printf '%s\n' "$UKI_SUM" > "$GRUB_SRC" 2>/dev/null || true
-        sync
-        echo "maze-sb-sign: SIGNED $GRUB (from $UKI, kernel $TARGET_KVER)"
+        if mv -f "$GRUB.maze-signed" "$GRUB" 2>/dev/null; then
+            printf '%s\n' "$TARGET_KVER" > "$GRUB.maze-kver" 2>/dev/null || true
+            printf '%s\n' "$UKI_SUM" > "$GRUB_SRC" 2>/dev/null || true
+            sync
+            echo "maze-sb-sign: SIGNED $GRUB (from $UKI, kernel $TARGET_KVER)"
+        else
+            rm -f "$GRUB.maze-signed"
+            echo "maze-sb-sign: FAIL   could not put the new image in place as $GRUB; the previous one is unchanged" >&2
+            status_ok=0
+        fi
     else
         rm -f "$GRUB.maze-signed"
         [ -z "$_strip_tmp" ] || rm -f "$_strip_tmp"
@@ -990,10 +1054,24 @@ done
 # signed. Remove them instead — but only in the configuration where they are
 # provably unused: kernel-install layout=uki AND no loader/entries/*.conf on
 # that ESP. Anything else keeps the old behaviour (sign, do not touch).
+#
+# "Provably unused" also means no other boot loader is set up to start them.
+# GRUB, Limine and similar name the kernel file in their configuration;
+# rEFInd finds loose kernels on its own. Someone who added one of those next
+# to Maze lost the kernel it boots on every signing run.
+other_loader_uses_loose_kernels() { # dir
+    [ -e /boot/grub/grub.cfg ] && return 0
+    for _ol in "$1"/EFI/refind "$1"/EFI/*/refind*.efi "$1"/refind_linux.conf /boot/refind_linux.conf; do
+        [ -e "$_ol" ] && return 0
+    done
+    find "$1" -maxdepth 4 -type f \( -iname '*.cfg' -o -iname '*.conf' \) -size -1024k \
+            -not -path "$1/loader/*" -exec grep -lsF vmlinuz {} + 2>/dev/null | grep -q .
+}
 _uki_only=0
-grep -qE '^[[:space:]]*layout=uki' /etc/kernel/install.conf 2>/dev/null && _uki_only=1
+grep -qE '^[[:space:]]*layout[[:space:]]*=[[:space:]]*uki' /etc/kernel/install.conf 2>/dev/null && _uki_only=1
 for d in $dirs; do
-    if [ "$_uki_only" = 1 ] && ! ls "$d"/loader/entries/*.conf >/dev/null 2>&1; then
+    if [ "$_uki_only" = 1 ] && ! ls "$d"/loader/entries/*.conf >/dev/null 2>&1 \
+       && ! other_loader_uses_loose_kernels "$d"; then
         for f in "$d"/vmlinuz-*; do
             [ -f "$f" ] || continue
             rm -f "$f" && echo "maze-sb-sign: removed loose ${f##*/} (unused with layout=uki; the UKI carries the kernel)"
@@ -1226,7 +1304,38 @@ ensure_nvram_entry() {
 DIRECT_LABEL="Maze Linux (no shim, Secure Boot off)"
 DIRECT_RECOVERY_LABEL="Maze Linux (recovery kernel, no shim)"
 
+# The other half of ensure_nvram_entry: when the recovery files are gone (the
+# second kernel was removed), the firmware menu kept offering entries that
+# led nowhere — found exactly when someone needs a way back. Removes only an
+# entry with exactly this label whose partition is THIS ESP, and only while its
+# file really is missing. Any doubt (ESP partition unknown, output not
+# understood) leaves NVRAM alone.
+remove_dead_nvram_entry() { # LABEL FILE
+    [ -e "$2" ] && return 0
+    command -v efibootmgr >/dev/null 2>&1 || return 0
+    [ -d /sys/firmware/efi/efivars ] || return 0
+    _rd_src="$(findmnt -no SOURCE --target "$ESP" 2>/dev/null || true)"
+    [ -n "$_rd_src" ] || return 0
+    _rd_guid="$(lsblk -no PARTUUID "$_rd_src" 2>/dev/null | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+    [ -n "$_rd_guid" ] || return 0
+    efibootmgr -v 2>/dev/null | grep -E '^Boot[0-9A-Fa-f]{4}' | while IFS= read -r _rd_line; do
+        _rd_num="$(printf '%s' "$_rd_line" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p')"
+        _rd_rest="$(printf '%s' "$_rd_line" | sed 's/^Boot[0-9A-Fa-f]\{4\}[* ] *//')"
+        _rd_label="$(printf '%s' "$_rd_rest" | cut -f1)"
+        [ "$_rd_label" = "$1" ] || continue
+        _rd_eg="$(printf '%s' "$_rd_rest" | sed -n 's/.*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p' | tr 'A-F' 'a-f')"
+        [ "$_rd_eg" = "$_rd_guid" ] || continue
+        [ -n "$_rd_num" ] || continue
+        if efibootmgr --quiet --bootnum "$_rd_num" --delete-bootnum >/dev/null 2>&1; then
+            echo "maze-sb-sign: removed firmware boot entry \"$1\" (Boot$_rd_num); its files are gone"
+        fi
+    done
+    return 0
+}
+
 install_recovery
+remove_dead_nvram_entry "$RECOVERY_LABEL" "$RECOVERY_IMG"
+remove_dead_nvram_entry "$DIRECT_RECOVERY_LABEL" "$RECOVERY_IMG"
 ensure_nvram_entry "$RECOVERY_LABEL" '\EFI\maze-recovery\BOOTX64.EFI' "$RECOVERY_IMG"
 ensure_nvram_entry "$DIRECT_LABEL" '\EFI\BOOT\grubx64.efi' "$GRUB"
 ensure_nvram_entry "$DIRECT_RECOVERY_LABEL" '\EFI\maze-recovery\grubx64.efi' "$RECOVERY_IMG"

@@ -46,11 +46,35 @@ command -v plymouth-set-default-theme >/dev/null 2>&1 || { echo "$SELF: plymouth
 
 # A pacman transaction may be building UKIs right now (and will pick up the new
 # theme itself if it does): never run kernel-install alongside it.
+#
+# "Running" means some process holds the lock file open, the same test
+# maze-sb-sign uses. A lock left behind by a crashed pacman has no holder, and
+# merely testing that the file exists kept this waiting 30 minutes at every
+# boot. A shutdown during the wait ends it at once: nothing has been started
+# yet, and the next boot retries.
+lockfile() {
+    _db="$(pacman-conf DBPath 2>/dev/null | head -n 1 || true)"
+    case "$_db" in /*) ;; *) _db=/var/lib/pacman/ ;; esac
+    printf '%s/db.lck\n' "${_db%/}"
+}
+lock_held() {
+    [ -e "$1" ] || return 1
+    find /proc/[0-9]*/fd -maxdepth 1 -lname "$1" 2>/dev/null | grep -q .
+}
+LOCK="$(lockfile)"
 waited=0
-while [ -e /var/lib/pacman/db.lck ] && [ "$waited" -lt 1800 ]; do
+while lock_held "$LOCK" && [ "$waited" -lt 1800 ]; do
+    if [ "$stopping" -eq 1 ]; then
+        echo "$SELF: shutting down; the boot splash will be checked again after the next start"
+        exit 0
+    fi
     [ "$waited" -eq 0 ] && echo "$SELF: waiting for the running pacman transaction to finish"
     sleep 3; waited=$((waited + 3))
 done
+if [ "$stopping" -eq 1 ]; then
+    echo "$SELF: shutting down; the boot splash will be checked again after the next start"
+    exit 0
+fi
 
 # Loop: the user may pick again while a rebuild runs, and the path unit does not
 # queue a second start while this one is active. Rebuild until the UKI matches

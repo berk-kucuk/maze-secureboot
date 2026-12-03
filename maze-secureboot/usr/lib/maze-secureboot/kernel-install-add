@@ -53,13 +53,16 @@ rc=$?
 
 uki_landed() {
     [ -n "$stamp" ] && [ -f "$TRUST_DB" ] && [ "$TRUST_DB" -nt "$stamp" ] || return 1
-    # Newest recorded build for this kernel (the list is appended to).
+    # Newest recorded entry for this kernel (the list is appended to). When
+    # 95-maze-sb-sign.install signed the image in place, maze-sb-sign recorded
+    # the signed bytes as the newest entry; otherwise it is ukify's build.
     want="$(awk -v k="$KVER" '$2 == k { s = $1 } END { print s }' "$TRUST_DB" 2>/dev/null)"
     [ -n "$want" ] || return 1
     for esp in "$(bootctl --print-esp-path 2>/dev/null || true)" \
                "$(bootctl --print-boot-path 2>/dev/null || true)" /efi /boot /boot/efi; do
         [ -n "$esp" ] && [ -d "$esp/EFI/Linux" ] || continue
-        for f in "$esp/EFI/Linux/"*"-$KVER.efi"; do
+        # Plain name, and the boot-counting form <token>-KVER+LEFT[-DONE].efi.
+        for f in "$esp/EFI/Linux/"*"-$KVER.efi" "$esp/EFI/Linux/"*"-$KVER+"*".efi"; do
             [ -f "$f" ] || continue
             [ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$want" ] && return 0
         done

@@ -8,6 +8,8 @@
 #   maze-sb-mok-cleanup              show what is enrolled and what would go
 #   maze-sb-mok-cleanup --apply      ask MokManager to delete it (next boot)
 #   maze-sb-mok-cleanup --keep-iso   leave the live-ISO key enrolled
+#   maze-sb-mok-cleanup --remove-other-machine-keys --apply
+#                                    also remove other Maze machine keys
 #
 # WHAT IT REMOVES, AND WHY
 #
@@ -20,9 +22,12 @@
 #     The only cost: booting a Maze live USB with Secure Boot on later means
 #     enrolling its MOK.cer again from MokManager (same steps as the first time).
 #
-#   * Machine keys of EARLIER installs on this computer. Their private halves
-#     went with the disk that was reinstalled, so they sign nothing any more;
-#     they are clutter, not a risk, and go along for the same price.
+#   * Only with --remove-other-machine-keys: other Maze MACHINE keys. Most are
+#     left over from earlier installs on this computer (their private halves
+#     went with the reinstalled disk). But a second Maze installation on
+#     another disk or partition of this computer has one too, and deleting it
+#     stops THAT system from booting with Secure Boot on — nothing here can
+#     tell the two apart. So they are listed, and kept unless you ask.
 #
 # WHAT IT NEVER TOUCHES
 #
@@ -50,12 +55,14 @@ die()  { echo "$SELF: ERROR - $*" >&2; exit 1; }
 
 APPLY=0
 KEEP_ISO=0
+REMOVE_OTHER=0
 ESP=""
 for a in "$@"; do
     case "$a" in
         --apply)    APPLY=1 ;;
         --keep-iso) KEEP_ISO=1 ;;
-        -h|--help)  sed -n '4,38p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --remove-other-machine-keys) REMOVE_OTHER=1 ;;
+        -h|--help)  sed -n '4,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*)         die "unknown option '$a'" ;;
         *)          ESP="$a" ;;
     esac
@@ -85,6 +92,7 @@ subject_of() { openssl x509 -inform DER -in "$1" -noout -subject 2>/dev/null | s
 say "keys this machine trusts through MOK:"
 DOOMED=""
 n_doomed=0
+n_other=0
 for f in "$TMP"/MOK-*.der; do
     [ -f "$f" ] || continue
     subj="$(subject_of "$f")"
@@ -100,14 +108,27 @@ for f in "$TMP"/MOK-*.der; do
     else
         case "$subj" in
             "$MACHINE_SUBJECT"*)
-                verdict="REMOVE - machine key of an earlier install (its private key is gone)"
-                DOOMED="$DOOMED $f"; n_doomed=$((n_doomed + 1)) ;;
+                if [ "$REMOVE_OTHER" = 1 ]; then
+                    verdict="REMOVE - another Maze machine key (--remove-other-machine-keys)"
+                    DOOMED="$DOOMED $f"; n_doomed=$((n_doomed + 1))
+                else
+                    verdict="keep   - another Maze machine key (earlier install, or a second Maze on this PC)"
+                    n_other=$((n_other + 1))
+                fi ;;
             *)
                 verdict="keep   - not a Maze key" ;;
         esac
     fi
     printf '  %-60s %s\n' "${subj:-<unreadable certificate>}" "$verdict"
 done
+
+if [ "$n_other" -gt 0 ]; then
+    echo
+    say "$n_other other Maze machine key(s) kept. A second Maze installation on this"
+    say "computer needs its own key to boot. If none does (they belong to earlier,"
+    say "reinstalled systems), remove them with:"
+    say "  sudo $SELF --remove-other-machine-keys --apply"
+fi
 
 if [ "$n_doomed" -eq 0 ]; then
     say "nothing to remove."

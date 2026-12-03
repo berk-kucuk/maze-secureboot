@@ -42,8 +42,19 @@ _install_shim() {
     # $1 = old /usr/local/bin path, $2 = packaged /usr/bin target.
     # Only ever replaces a file that is ALREADY there: a machine installed from
     # a new ISO has nothing at the old path and gets no shim.
-    [ -e "$1" ] || return 0
-    cat > "$1" <<SHIM
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    # Already our shim: nothing to do (and no rewrite on every upgrade).
+    if [ -f "$1" ] && [ ! -L "$1" ] && grep -qs "$_SHIM_MARK" "$1"; then
+        return 0
+    fi
+    # Written next to it and renamed over it. Writing with `cat > "$1"` went
+    # THROUGH a symlink: a /usr/local/bin/maze-sb-sign -> /usr/bin/maze-sb-sign
+    # link turned the packaged signer itself into a shim that exec'd itself
+    # forever, hanging every pacman hook. The rename replaces the link, never
+    # its target.
+    _tmp="$1.maze-new"
+    rm -f "$_tmp"
+    if cat > "$_tmp" <<SHIM
 #!/bin/sh
 $_SHIM_MARK
 # The installer used to write the real script here. It is now shipped by the
@@ -51,8 +62,16 @@ $_SHIM_MARK
 # (old pacman hooks, old systemd units, local scripts) working.
 exec $2 "\$@"
 SHIM
-    chmod 755 "$1" 2>/dev/null || true
-    echo ">> maze-secureboot: $1 is now a shim for $2"
+    then
+        chmod 755 "$_tmp" 2>/dev/null || true
+        if mv -f "$_tmp" "$1" 2>/dev/null; then
+            echo ">> maze-secureboot: $1 is now a shim for $2"
+            return 0
+        fi
+    fi
+    rm -f "$_tmp"
+    echo ">> maze-secureboot: WARNING - could not replace $1 with a shim for $2"
+    return 0
 }
 
 _migrate() {
@@ -200,17 +219,32 @@ _clear_nvpcr_failures() {
 }
 
 # maze-splash-sync rebuilds the UKI when the Plymouth theme setting changes, and
-# skips the rebuild when the theme matches the one recorded here. Record the
-# theme the machine has now (the boot image was built with it), so the first
-# unrelated edit to /etc/plymouth does not cost a needless rebuild. Never
-# overwrites an existing record.
+# skips the rebuild when the theme matches the one recorded here. On a FRESH
+# install the boot image was just built from the current configuration, so
+# record that theme: the first unrelated edit to /etc/plymouth then costs no
+# rebuild. Never overwrites an existing record.
 _init_splash_stamp() {
     _s=/var/lib/maze-secureboot/splash-theme
     [ -e "$_s" ] && return 0
     command -v plymouth-set-default-theme >/dev/null 2>&1 || return 0
     _t="$(plymouth-set-default-theme 2>/dev/null || true)"
     [ -n "$_t" ] || return 0
-    mkdir -p /var/lib/maze-secureboot && printf '%s\n' "$_t" > "$_s"
+    { mkdir -p /var/lib/maze-secureboot && printf '%s\n' "$_t" > "$_s"; } 2>/dev/null || true
+}
+
+# On an UPGRADE that assumption is false. Before 2.2.0 a theme picked in System
+# Settings never reached the boot image, and 2.2.0/2.2.1 then recorded the
+# picked theme as if it had — so the splash fix never took effect on exactly
+# the machines it was for. Coming from any of those versions, drop the record:
+# maze-splash-sync checks again at the next start and rebuilds once, in the
+# background, only if the image is not already right.
+_reset_splash_stamp() { # old version
+    [ -n "${1:-}" ] || return 0
+    command -v vercmp >/dev/null 2>&1 || return 0
+    if [ "$(vercmp "$1" 2.2.2-1 2>/dev/null || echo 0)" -lt 0 ] 2>/dev/null; then
+        rm -f /var/lib/maze-secureboot/splash-theme 2>/dev/null || true
+    fi
+    return 0
 }
 
 post_install() {
@@ -246,7 +280,7 @@ post_install() {
 }
 
 post_upgrade() {
-    _init_splash_stamp
+    _reset_splash_stamp "${2:-}"
     # Still run the migration: it is idempotent, and it also covers a machine
     # that had this package but was later re-touched by an old installer.
     _migrate
