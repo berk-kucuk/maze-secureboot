@@ -590,7 +590,9 @@ staged_rollback_root() {  # $1 = default subvolume id; prints its path
 if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
     _cur_id="$(findmnt -no OPTIONS / | tr ',' '\n' | sed -n 's/^subvolid=//p')"
     _def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
-    if grep -qs 'rootflags=[^ ]*subvol=' "$CMDLINE_FILE"; then
+    # subvol= or subvolid=, as any component of rootflags= (same rule as
+    # maze-snapshots >= 1.1.0-9). `rootflags=subvolid=256` pins the root too.
+    if grep -qsE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' "$CMDLINE_FILE"; then
         skip "Root subvolume is pinned in the cmdline - snapper rollback will NOT take effect (see maze-enable-rollback)"
     elif [ -z "$_def_id" ] || [ -z "$_cur_id" ]; then
         skip "Could not read the btrfs default subvolume"
