@@ -72,7 +72,7 @@ cmd_save() {
         printf '%s\n' "$_pkgs" | grep -Fxq -- "$_pb" || continue
         _d="${_p%/pkgbase}"
         _k="${_d##*/}"
-        [ -f "$_d/vmlinuz" ] && valid_kver "$_k" || continue
+        if ! { [ -f "$_d/vmlinuz" ] && valid_kver "$_k"; }; then continue; fi
         rm -rf "${SNAP:?}/${_k:?}"
         if cp -al "$_d" "$SNAP/$_k" 2>/dev/null; then
             # Headers are linux-headers' business and DKMS builds against

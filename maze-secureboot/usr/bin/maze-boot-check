@@ -31,6 +31,7 @@ KEYDIR=/var/lib/maze-secureboot
 CRT="$KEYDIR/MOK.crt"
 # The one trustworthy "signed with this key" test (see sbcheck.sh for why
 # `sbverify --cert` alone is not).
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/sbcheck.sh
 
 QUIET=0
@@ -94,6 +95,7 @@ flush() {
 [ "$(id -u)" -eq 0 ] || { echo "maze-boot-check: must run as root (the ESP is readable by root only)" >&2; exit 2; }
 
 # Same rule as the signer (esp.sh), so both always look at the same partition.
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/esp.sh
 ESP="$(maze_find_esp || true)"
 if [ -z "$ESP" ] || [ ! -d "$ESP/EFI" ]; then
@@ -797,6 +799,7 @@ fi
 if ! command -v efibootmgr >/dev/null 2>&1 || [ ! -d /sys/firmware/efi/efivars ]; then
     skip "Could not read the firmware boot entries"
 else
+    # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
     _ev="$(efibootmgr -v 2>/dev/null | tr 'A-Z' 'a-z')"
     if printf '%s\n' "$_ev" | grep -F 'maze linux	' | grep -Fq '\efi\maze\shimx64.efi'; then
         ok "Firmware entry \"Maze Linux\" starts \\EFI\\maze\\shimx64.efi"

@@ -46,6 +46,7 @@ TRUST_DB="$KEYDIR/trusted-ukis"
 
 # The one trustworthy "signed with this key" test (see sbcheck.sh for why
 # `sbverify --cert` alone is not).
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/sbcheck.sh
 
 # kernel-install's KERNEL_VERSION: a plain token, never a path or a field
@@ -242,6 +243,7 @@ done
 # used to be taken as the ESP, and shim was then written onto the root disk
 # while the real ESP was never updated.
 # (The rule is shared with every other tool of this package: esp.sh.)
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/esp.sh
 [ -n "$ESP" ] || ESP="$(maze_find_esp || true)"
 if [ -z "$ESP" ] || [ ! -d "$ESP" ]; then
@@ -1916,6 +1918,7 @@ nvram_list() {
         [ "$_nl_eg" = "$_nl_guid" ] || continue
         _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*File(\([^)]*\)).*/\1/p')"
         [ -n "$_nl_path" ] || _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*)\/\(\\[^[:space:]]*\).*/\1/p')"
+        # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
         printf '%s %s\n' "$_nl_num" "$(printf '%s' "$_nl_path" | tr 'A-Z' 'a-z')"
     done
 }
@@ -1937,6 +1940,7 @@ nvram_drop_label() { # label
 # end. Nothing is written when the entry is already right.
 nvram_point() { # label loader first|last
     command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ] || return 0
+    # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
     _np_want="$(printf '%s' "$2" | tr 'A-Z' 'a-z')"
     _np_list="$(nvram_list "$1")"
     # ENVIRON, not -v: awk -v turns the \ of \EFI\maze\... into escapes, so the
@@ -2028,7 +2032,7 @@ arm_shim_trial() {
         return 0
     fi
     # Room for the copy of grubx64.efi plus the next kernel update.
-    _at_need="$(( $(wc -c < "$BOOT2") / 1024 * 2 + 51200 ))"
+    _at_need="$(( $(wc -c < "$BOOT2") * 2 / 1024 + 51200 ))"
     _at_free="$(esp_free_kb)"
     if [ -n "$_at_free" ] && [ "$_at_free" -lt "$_at_need" ]; then
         echo "maze-sb-sign: NOTE - not enough ESP space to try shim $_at_v (need ~$(( _at_need / 1024 )) MB); keeping shim $_at_lv" >&2

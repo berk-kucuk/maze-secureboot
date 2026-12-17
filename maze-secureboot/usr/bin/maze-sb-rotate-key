@@ -65,6 +65,7 @@ for _t in mokutil openssl sbsign sbverify sbattach flock; do
 done
 [ -x "$SIGNER" ] || die "$SIGNER is missing"
 
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/esp.sh
 if [ -z "$ESP" ]; then
     ESP="$(maze_find_esp || true)"
@@ -94,6 +95,7 @@ any_pending() {
 
 # --- signatures ----------------------------------------------------------------
 # See sbcheck.sh: `sbverify --cert` alone accepts foreign signature chains.
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/sbcheck.sh
 verifies() { maze_signed_by "$1" "$2"; }
 signature_count() { (sbverify --list "$1") 2>/dev/null | grep -c '^signature [0-9]' || true; }
