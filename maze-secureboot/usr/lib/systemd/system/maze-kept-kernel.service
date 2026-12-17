@@ -1,0 +1,21 @@
+# Managed by Maze Linux (maze-secureboot).
+# Starting the previous kernel version from the boot menu (or the one a cut-off
+# upgrade left behind): its modules are kept outside /usr/lib/modules/<kver>,
+# so put them in place before udev and systemd-modules-load look for them.
+[Unit]
+Description=Modules for the kept previous kernel (Maze)
+Documentation=file:///usr/lib/maze-secureboot/keep-kernel
+DefaultDependencies=no
+ConditionPathExists=!/usr/lib/modules/%v/modules.dep
+After=systemd-remount-fs.service
+Before=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service local-fs-pre.target sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/maze-secureboot/keep-kernel mount %v
+ExecStop=/usr/lib/maze-secureboot/keep-kernel umount %v
+
+[Install]
+WantedBy=sysinit.target

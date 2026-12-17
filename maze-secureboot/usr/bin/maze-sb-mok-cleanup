@@ -46,6 +46,8 @@ SELF=maze-sb-mok-cleanup
 KEYDIR=/var/lib/maze-secureboot
 CER="$KEYDIR/MOK.cer"
 CRT="$KEYDIR/MOK.crt"
+# The one trustworthy "signed with this key" test (see sbcheck.sh).
+. /usr/lib/maze-secureboot/sbcheck.sh
 ISO_CER=/usr/share/maze-secureboot/live-iso-mok.cer
 ISO_SUBJECT="CN=Maze Linux Secure Boot"
 MACHINE_SUBJECT="CN=Maze Linux Secure Boot machine key"
@@ -137,19 +139,22 @@ fi
 
 # Every image shim may be asked to start must already verify with THIS
 # machine's key; otherwise one of the keys above may still be what it needs.
-[ -n "$ESP" ] || ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-[ -n "$ESP" ] && [ -d "$ESP/EFI" ] || ESP=/boot
-[ -d "$ESP/EFI" ] || ESP=/efi
-[ -d "$ESP/EFI" ] || die "no ESP found (pass its mount point as an argument)"
+. /usr/lib/maze-secureboot/esp.sh
+[ -n "$ESP" ] || ESP="$(maze_find_esp || true)"
+[ -n "$ESP" ] && [ -d "$ESP/EFI" ] || die "no ESP found (pass its mount point as an argument)"
 bad=0
-for img in "$ESP/EFI/BOOT/grubx64.efi" "$ESP/EFI/maze-recovery/grubx64.efi"; do
+for img in "$ESP/EFI/maze/grubx64.efi" "$ESP"/EFI/Linux/*.efi "$ESP/EFI/BOOT/grubx64.efi" "$ESP/EFI/maze-recovery/grubx64.efi"; do
     [ -f "$img" ] || continue
-    if ! (sbverify --cert "$CRT" "$img") >/dev/null 2>&1; then
+    # EFI/BOOT may belong to another system on a shared ESP (3.0 layout).
+    [ "$img" = "$ESP/EFI/BOOT/grubx64.efi" ] && [ "$(maze_boot_layout)" = maze ] \
+        && [ ! -e "$ESP/EFI/BOOT/.maze" ] && continue
+    if ! maze_signed_by "$img" "$CRT"; then
         echo "$SELF: ${img#"$ESP"/} does not verify with this machine's key" >&2
         bad=1
     fi
 done
-[ -f "$ESP/EFI/BOOT/grubx64.efi" ] || { echo "$SELF: $ESP/EFI/BOOT/grubx64.efi is missing" >&2; bad=1; }
+[ -f "$ESP/EFI/maze/grubx64.efi" ] || [ -f "$ESP/EFI/BOOT/grubx64.efi" ] \
+    || { echo "$SELF: no boot image on $ESP (EFI/maze/grubx64.efi or EFI/BOOT/grubx64.efi)" >&2; bad=1; }
 [ "$bad" = 0 ] || die "not removing anything until the boot images are signed with this machine's key (sudo maze-sb-sign --force-bootloader)"
 
 if [ "$APPLY" != 1 ]; then

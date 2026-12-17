@@ -1,0 +1,21 @@
+# Managed by Maze Linux (maze-secureboot).
+# Boot counting: systemd-boot gives every new kernel three tries
+# (/etc/kernel/tries); systemd-bless-boot marks it good once boot-complete.target
+# is reached. On its own that target is reached right after sysinit, which
+# proves little more than that the root file system mounted. A kernel counts as
+# good here only once the system reached multi-user.target: /boot mounted, the
+# network and the display manager started. A start that ends in the emergency
+# shell, or that never gets there, is a failed try.
+[Unit]
+Description=Mark this start as good for the boot menu once it is fully up (Maze)
+Documentation=man:systemd-bless-boot.service(8)
+After=multi-user.target
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+
+[Install]
+WantedBy=boot-complete.target

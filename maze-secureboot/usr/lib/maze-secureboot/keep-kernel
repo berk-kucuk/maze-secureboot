@@ -1,0 +1,168 @@
+#!/bin/sh
+# Managed by Maze Linux (maze-secureboot).
+#
+# keep-kernel — keep the previous version of a kernel bootable after an upgrade,
+# and survive an upgrade that was cut off half way.
+#
+# WHY
+#
+# Arch replaces a kernel in place: upgrading `linux` deletes
+# /usr/lib/modules/<old> in the same transaction that installs the new one. Its
+# UKI stays on the ESP and the boot menu still lists it, but a kernel without
+# its modules cannot mount /boot, load a GPU driver or bring up the network. So
+# the one image that would be the natural way back from a bad new kernel was a
+# trap — and an upgrade killed half way (power cut, closed terminal) left the
+# kernel on the ESP with no modules at all.
+#
+# HOW
+#
+#   save   (PreTransaction, kernel packages being upgraded) — hard-link
+#          /usr/lib/modules/<kver> into /usr/lib/modules/.maze-keep/<kver>.
+#          Hard links: no copy, no space, done in a second.
+#   settle (PostTransaction) — the snapshot of a version that is gone while the
+#          same kernel package is still installed becomes the KEPT previous
+#          version, /usr/lib/modules/.maze-kept/<kver> (one per kernel package;
+#          older kept versions go). Any other snapshot is dropped. A transaction
+#          that never reached this step leaves its snapshot behind on purpose.
+#   mount  (early boot, maze-kept-kernel.service) — booting a kernel whose
+#          modules are missing: bind-mount the kept version or the snapshot of
+#          a cut-off upgrade onto /usr/lib/modules/<kver> before udev and
+#          systemd-modules-load look for them.
+#   umount (shutdown) — take that mount away again.
+#
+# The kept files never sit in /usr/lib/modules/<kver> itself: pacman would then
+# refuse to install that exact version again ("exists in filesystem"), and the
+# usual reason to install it again is that the new one is broken. While
+# mounted they do — but only while that old kernel is running.
+#
+# maze-sb-sign keeps a kept version's UKI on the ESP, never makes it the
+# default, and drops kept versions first when the ESP runs short of space.
+set -u
+
+MODDIR=/usr/lib/modules
+SNAP="$MODDIR/.maze-keep"
+KEPT="$MODDIR/.maze-kept"
+
+say() { echo "maze-keep-kernel: $*"; }
+
+# Installed (package-owned) kernel versions whose pkgbase is $1.
+installed_for() {
+    for _p in "$MODDIR"/*/pkgbase; do
+        [ -r "$_p" ] || continue
+        [ "$(cat "$_p" 2>/dev/null)" = "$1" ] || continue
+        _d="${_p%/pkgbase}"
+        [ -f "$_d/vmlinuz" ] || continue
+        printf '%s\n' "${_d##*/}"
+    done
+}
+
+valid_kver() {
+    case "$1" in ''|.*|*/*|*[!A-Za-z0-9._+~-]*) return 1 ;; esac
+    return 0
+}
+
+cmd_save() {
+    # stdin: package names (NeedsTargets)
+    _pkgs="$(cat)"
+    [ -n "$_pkgs" ] || return 0
+    mkdir -p "$SNAP" || return 0
+    for _p in "$MODDIR"/*/pkgbase; do
+        [ -r "$_p" ] || continue
+        _pb="$(cat "$_p" 2>/dev/null)"
+        printf '%s\n' "$_pkgs" | grep -Fxq -- "$_pb" || continue
+        _d="${_p%/pkgbase}"
+        _k="${_d##*/}"
+        [ -f "$_d/vmlinuz" ] && valid_kver "$_k" || continue
+        rm -rf "${SNAP:?}/${_k:?}"
+        if cp -al "$_d" "$SNAP/$_k" 2>/dev/null; then
+            # Headers are linux-headers' business and DKMS builds against
+            # them; a kept kernel needs only what it loads.
+            rm -rf "$SNAP/$_k/build" "$SNAP/$_k/source"
+        else
+            rm -rf "${SNAP:?}/${_k:?}"
+        fi
+    done
+    return 0
+}
+
+cmd_settle() {
+    if [ -d "$SNAP" ]; then
+        for _d in "$SNAP"/*/; do
+            [ -d "$_d" ] || continue
+            _k="${_d%/}"; _k="${_k##*/}"
+            valid_kver "$_k" || { rm -rf "${_d%/}"; continue; }
+            if [ -f "$MODDIR/$_k/vmlinuz" ]; then
+                rm -rf "${_d%/}"          # still installed: nothing was replaced
+                continue
+            fi
+            _pb="$(cat "$_d/pkgbase" 2>/dev/null || true)"
+            if [ -z "$_pb" ] || [ -z "$(installed_for "$_pb")" ]; then
+                rm -rf "${_d%/}"          # the package went away: nothing to fall back to
+                continue
+            fi
+            mkdir -p "$KEPT" || continue
+            # One kept version per kernel package: the one just replaced.
+            for _o in "$KEPT"/*/; do
+                [ -d "$_o" ] || continue
+                [ "$(cat "$_o/pkgbase" 2>/dev/null)" = "$_pb" ] || continue
+                _ok="${_o%/}"; _ok="${_ok##*/}"
+                mountpoint -q "$MODDIR/$_ok" 2>/dev/null && continue   # running it right now
+                rm -rf "${_o%/}"
+            done
+            rm -rf "${KEPT:?}/${_k:?}"
+            if mv "${_d%/}" "$KEPT/$_k" 2>/dev/null; then
+                say "kept $_pb $_k as the previous version (in the boot menu)"
+            else
+                rm -rf "${_d%/}"
+            fi
+        done
+        rmdir "$SNAP" 2>/dev/null || true
+    fi
+    # A kept version whose package is gone has nothing left to be a fallback for.
+    if [ -d "$KEPT" ]; then
+        for _o in "$KEPT"/*/; do
+            [ -d "$_o" ] || continue
+            _pb="$(cat "$_o/pkgbase" 2>/dev/null || true)"
+            [ -n "$_pb" ] && [ -n "$(installed_for "$_pb")" ] && continue
+            _ok="${_o%/}"; _ok="${_ok##*/}"
+            mountpoint -q "$MODDIR/$_ok" 2>/dev/null && continue
+            rm -rf "${_o%/}"
+        done
+    fi
+    return 0
+}
+
+cmd_mount() {
+    _k="${1:-$(uname -r)}"
+    valid_kver "$_k" || return 0
+    [ -e "$MODDIR/$_k/modules.dep" ] && return 0
+    for _src in "$KEPT/$_k" "$SNAP/$_k"; do
+        [ -e "$_src/modules.dep" ] || continue
+        mkdir -p "$MODDIR/$_k" || return 1
+        if mount --bind "$_src" "$MODDIR/$_k"; then
+            say "kernel $_k: using the kept modules in $_src"
+            return 0
+        fi
+    done
+    return 0
+}
+
+cmd_umount() {
+    _k="${1:-$(uname -r)}"
+    valid_kver "$_k" || return 0
+    mountpoint -q "$MODDIR/$_k" 2>/dev/null || return 0
+    umount "$MODDIR/$_k" 2>/dev/null || umount -l "$MODDIR/$_k" 2>/dev/null || true
+    # The empty mount point would make the version look installed to tools that
+    # only test for the directory.
+    rmdir "$MODDIR/$_k" 2>/dev/null || true
+    return 0
+}
+
+case "${1:-}" in
+    save)   cmd_save ;;
+    settle) cmd_settle ;;
+    mount)  cmd_mount "${2:-}" ;;
+    umount) cmd_umount "${2:-}" ;;
+    *) echo "usage: keep-kernel save|settle|mount [KVER]|umount [KVER]" >&2; exit 2 ;;
+esac
+exit 0

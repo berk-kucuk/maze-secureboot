@@ -90,14 +90,13 @@ fi
 # Anything short of this is guesswork: an edit to /etc/kernel/cmdline only takes
 # effect if it survived into THIS binary, and under Secure Boot there is no boot
 # menu to check it from — the cmdline is baked in and signed.
-ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-if [ -z "${ESP:-}" ] || [ ! -d "$ESP/EFI" ]; then
-    ESP=/boot
-    for _c in /efi /boot /boot/efi; do
-        if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
-    done
-fi
+. /usr/lib/maze-secureboot/esp.sh
+ESP="$(maze_find_esp || echo /boot)"
 BOOTX="$ESP/EFI/BOOT/grubx64.efi"
+if [ "$(maze_boot_layout)" = maze ]; then
+    # 3.0 boot menu: the image of the default kernel.
+    BOOTX="$(maze_boot_uki "$ESP" "$(maze_boot_kver "$ESP" || true)" || true)"
+fi
 if [ -f "$BOOTX" ] && command -v objcopy >/dev/null 2>&1; then
     # .cmdline is stored NUL-padded; strip the padding so it prints as one line.
     cmdline="$(objcopy -O binary --only-section=.cmdline "$BOOTX" /dev/stdout 2>/dev/null | tr -d '\000' || true)"

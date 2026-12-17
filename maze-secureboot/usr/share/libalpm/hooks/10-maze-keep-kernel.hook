@@ -1,0 +1,19 @@
+# Managed by Maze Linux (maze-secureboot).
+# After the kernel upgrade: the replaced version becomes the kept previous
+# version, before the UKIs are built and signed (85-, zz-).
+[Trigger]
+Type = Package
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = linux
+Target = linux-lts
+Target = linux-zen
+Target = linux-hardened
+Target = linux-rt
+Target = linux-rt-lts
+
+[Action]
+Description = Keeping the previous kernel version bootable (Maze)...
+When = PostTransaction
+Exec = /usr/lib/maze-secureboot/keep-kernel settle

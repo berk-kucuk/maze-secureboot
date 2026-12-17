@@ -35,6 +35,7 @@ this package, so every existing Maze install picks it up on the next
 | `/usr/lib/kernel/install.d/85-maze-sb-trust.install` | Records the sha256 of the UKI `kernel-install add` just built (in `/var/lib/maze-secureboot/trusted-ukis`), before it reaches the ESP. `maze-sb-sign` signs only UKIs listed there whose kernel is installed; anything else on the ESP is reported as REFUSED and left untouched. |
 | `/usr/lib/kernel/install.d/95-maze-sb-sign.install` | Signs inline during every `kernel-install add`, including manual ones. |
 | `/usr/lib/maze-secureboot/kernel-install-add` | Wrapper both rebuild paths use. If `kernel-install add` fails but the new UKI provably reached the ESP (sha256 matches this run's build record), the failure came from a non-Maze plugin running after the boot image was in place — reported as a warning, not as "do NOT reboot". |
+| `/usr/lib/maze-secureboot/{sbcheck,esp}.sh` | Shared by every tool here: `maze_signed_by` (the strict "signed with this key" test, see below) and `maze_find_esp` (one ESP-detection rule, so the signer and the checker always look at the same partition). |
 | `/etc/kernel/install.d/99-uki-uefi-setup.install` → `/dev/null` | Masks virt-firmware's plugin, which registers UKIs as direct firmware entries (wrong on a shim chain) and, since 26.10, fails every `kernel-install add` with "shim binary needed but not found". |
 | `/usr/lib/systemd/system/maze-splash-sync.{service,path}` | Puts the chosen boot splash into the UKI. KDE's Boot Splash Screen module and `plymouth-set-default-theme` only write `/etc/plymouth/plymouthd.conf` and run the inert `mkinitcpio -P`, so on its own a new theme never reaches the boot image. The path unit sees the change and runs `maze-initramfs-rebuild`, once per actual theme change (the theme the UKI was built with is kept in `/var/lib/maze-secureboot/splash-theme`). A shutdown waits for a running rebuild instead of cutting it off, and every boot checks once more and finishes anything left over. |
 | `/usr/lib/systemd/system/maze-sb-resign.{service,path}` | Self-heal for kernel writes with no pacman transaction. When it fires during a pacman transaction (UKIs still being built), it waits for pacman to finish and signs the final state instead of failing on a half-built set. |
@@ -123,22 +124,46 @@ can keep them safe:
 shim writes its own SBAT revocations into firmware the first time it runs, and
 that cannot be undone:
 
-1. **Checked first:** Microsoft-signed; its generation not revoked by the
-   firmware (`SbatLevelRT`); not older than the last known good; and the
-   revocations it would apply must not revoke the systemd-stub the UKIs are
-   built on.
-2. **Trial:** it goes into `EFI/BOOT` only; `EFI/maze-recovery` keeps the last
-   known good shim.
-3. **Promotion:** after a boot with Secure Boot on that came through the primary
-   chain (systemd-stub's `StubImageIdentifier`), it becomes the last known good
-   and the recovery chain follows.
-4. **Rejection:** if that boot came through the recovery entry instead, it is
-   recorded in `/var/lib/maze-secureboot/shim-rejected` and the last known good
-   goes back. `sudo maze-sb-sign --retry-shim` offers it again.
+1. **Checked first:** Microsoft-signed **by a CA in this firmware's `db`** (the
+   Microsoft UEFI CA 2011 expired in 2026; a shim signed only with the 2023 CA
+   does not start on firmware that lacks it, and a firmware update is what adds
+   it); its generation not revoked by the firmware (`SbatLevelRT`); not older
+   than the last known good; and the revocations it would apply must not revoke
+   the systemd-stub the UKIs are built on.
+2. **One-time trial** (only while Secure Boot is on): the candidate goes into
+   `EFI/maze-trial` with a copy of `grubx64.efi`, gets a firmware entry, and
+   `BootNext` points at it. `EFI/BOOT` keeps the last known good shim. The
+   firmware uses `BootNext` once, so if the new shim does not start, the next
+   start is the usual one again — no boot menu, no user action.
+3. **Promotion:** the next start came up with Secure Boot on through
+   `EFI/maze-trial` (systemd-stub's `StubImageIdentifier`): the candidate becomes
+   the last known good and moves into `EFI/BOOT` and the recovery chain.
+4. **Rejection:** the next start came through `EFI/BOOT` instead. It is recorded
+   in `/var/lib/maze-secureboot/shim-rejected`; `sudo maze-sb-sign --retry-shim`
+   offers it again. A firmware that ignores `BootNext` is treated the same way
+   (the shim could not be tried safely).
 
 If the last known good is itself revoked, the candidate goes everywhere at once
 (there is nothing left to protect). `maze-boot-check` reports a trial, a
 rejection, and any shim on the ESP the firmware has revoked.
+
+Until 2.2 the trial put the candidate straight into `EFI/BOOT` and relied on the
+firmware falling through to the recovery entry at the end of `BootOrder`; many
+firmwares stop on "Security Violation" instead. A trial still pending from that
+scheme is settled by the old rules.
+
+## "Signed with this machine's key" — `sbcheck.sh`
+
+`sbverify --cert MOK.crt IMAGE` is **not** proof that IMAGE was signed with the
+machine key: it also accepts a signature made by any foreign key whose
+certificate comes with an intermediate CA (tested with sbsigntools 0.9.5 /
+OpenSSL 4.1). Up to 2.2, `maze-sb-sign` took that answer as "this UKI is ours",
+so a UKI planted on the ESP and signed that way was re-signed with the machine
+key and installed as `grubx64.efi` — a Secure Boot bypass for anyone who could
+write to the ESP. Every tool now uses `maze_signed_by` from
+`/usr/lib/maze-secureboot/sbcheck.sh`: exactly one signature, its digest matches
+the image (sbverify), and OpenSSL, given the machine certificate and nothing
+from the signature itself, verifies that signature with its public key.
 
 ## The emergency shell
 
@@ -244,7 +269,7 @@ makepkg -si
 ## Build
 
 ```bash
-./build.sh                       # -> maze-secureboot-1.1.0-1-any.pkg.tar.zst
+./build.sh                       # -> maze-secureboot-<pkgver>-<pkgrel>-any.pkg.tar.zst
 ./build.sh --install             # build + pacman -U
 ./build.sh --repo ../MazeLinux/localrepo
 ```

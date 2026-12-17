@@ -1,0 +1,18 @@
+# Managed by Maze Linux (maze-secureboot).
+# Before a kernel package is upgraded: hard-link its modules aside, so the
+# version being replaced stays bootable (see /usr/lib/maze-secureboot/keep-kernel).
+[Trigger]
+Type = Package
+Operation = Upgrade
+Target = linux
+Target = linux-lts
+Target = linux-zen
+Target = linux-hardened
+Target = linux-rt
+Target = linux-rt-lts
+
+[Action]
+Description = Keeping the current kernel's modules as a way back (Maze)...
+When = PreTransaction
+Exec = /usr/lib/maze-secureboot/keep-kernel save
+NeedsTargets

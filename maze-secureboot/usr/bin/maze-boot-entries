@@ -54,7 +54,9 @@ set -u
 LABELS="Maze Linux
 Maze Linux (recovery kernel)
 Maze Linux (no shim, Secure Boot off)
-Maze Linux (recovery kernel, no shim)"
+Maze Linux (recovery kernel, no shim)
+Maze Linux (shim trial)
+Maze Linux (boot menu trial)"
 
 CLEAN=0
 YES=0

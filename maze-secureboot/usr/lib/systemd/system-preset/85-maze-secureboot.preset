@@ -10,3 +10,5 @@ enable maze-boot-guard.path
 enable maze-boot-check.timer
 enable maze-splash-sync.path
 enable maze-splash-sync.service
+enable maze-kept-kernel.service
+enable maze-boot-good.service

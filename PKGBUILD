@@ -41,8 +41,8 @@
 # /usr/local/bin paths so nothing that still references them can break.
 
 pkgname=maze-secureboot
-pkgver=2.2.2
-pkgrel=2
+pkgver=3.0.0
+pkgrel=5
 pkgdesc="Maze Linux Secure Boot chain — UKI rebuild, MOK signing, and a boot-chain check that blocks unsafe reboots"
 arch=('any')
 url="https://mazelinux.berkkucukk.com.tr"
@@ -76,6 +76,8 @@ backup=(
   # Without this, `pacman -Syu` on every installed Maze would stop with
   # "exists in filesystem" until the user ran --overwrite by hand.
   'etc/kernel/install.conf'
+  # 3.0: how many starts a new kernel gets before the boot menu skips it.
+  'etc/kernel/tries'
 )
 source=()
 
@@ -116,6 +118,7 @@ package() {
             "${pkgdir}"/usr/lib/maze-secureboot/mkinitcpio-hooks \
             "${pkgdir}"/usr/lib/maze-secureboot/kernel-install-add \
             "${pkgdir}"/usr/lib/maze-secureboot/splash-sync \
+            "${pkgdir}"/usr/lib/maze-secureboot/keep-kernel \
             "${pkgdir}"/usr/lib/kernel/install.d/85-maze-sb-trust.install \
             "${pkgdir}"/usr/lib/kernel/install.d/95-maze-sb-sign.install \
             "${pkgdir}"/usr/lib/systemd/system-generators/maze-sulogin-generator
@@ -124,6 +127,9 @@ package() {
             "${pkgdir}"/usr/lib/systemd/system/maze-boot-guard.* \
             "${pkgdir}"/usr/lib/systemd/system/maze-boot-check.* \
             "${pkgdir}"/usr/lib/systemd/system/maze-splash-sync.* \
+            "${pkgdir}"/usr/lib/systemd/system/maze-boot-good.service \
+            "${pkgdir}"/usr/lib/systemd/system/maze-kept-kernel.service \
+            "${pkgdir}"/etc/kernel/tries \
             "${pkgdir}"/usr/lib/systemd/system/systemd-boot-update.service.d/*.conf \
             "${pkgdir}"/usr/lib/systemd/system/systemd-tpm2-setup-early.service.d/*.conf \
             "${pkgdir}"/usr/lib/systemd/system/systemd-pcrproduct.service.d/*.conf \
@@ -131,5 +137,7 @@ package() {
             "${pkgdir}"/usr/lib/systemd/system-preset/*.preset \
             "${pkgdir}"/etc/xdg/autostart/*.desktop \
             "${pkgdir}"/etc/profile.d/*.sh \
-            "${pkgdir}"/usr/share/maze-secureboot/live-iso-mok.cer
+            "${pkgdir}"/usr/share/maze-secureboot/live-iso-mok.cer \
+            "${pkgdir}"/usr/lib/maze-secureboot/sbcheck.sh \
+            "${pkgdir}"/usr/lib/maze-secureboot/esp.sh
 }

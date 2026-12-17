@@ -29,6 +29,9 @@ FLAG_DIR=/var/lib/maze
 FLAG="$FLAG_DIR/boot-unsafe"
 KEYDIR=/var/lib/maze-secureboot
 CRT="$KEYDIR/MOK.crt"
+# The one trustworthy "signed with this key" test (see sbcheck.sh for why
+# `sbverify --cert` alone is not).
+. /usr/lib/maze-secureboot/sbcheck.sh
 
 QUIET=0
 REPAIR=0
@@ -90,15 +93,11 @@ flush() {
 
 [ "$(id -u)" -eq 0 ] || { echo "maze-boot-check: must run as root (the ESP is readable by root only)" >&2; exit 2; }
 
-ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-if [ -z "${ESP:-}" ] || [ ! -d "$ESP" ]; then
-    ESP=""
-    for _c in /efi /boot; do
-        if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
-    done
-fi
+# Same rule as the signer (esp.sh), so both always look at the same partition.
+. /usr/lib/maze-secureboot/esp.sh
+ESP="$(maze_find_esp || true)"
 if [ -z "$ESP" ] || [ ! -d "$ESP/EFI" ]; then
-    echo "maze-boot-check: no ESP found (tried bootctl, /efi, /boot)" >&2
+    echo "maze-boot-check: no ESP found (tried bootctl, /efi, /boot, /boot/efi)" >&2
     exit 2
 fi
 
@@ -115,6 +114,11 @@ if [ "$REPAIR" = 1 ]; then
 fi
 
 GRUB="$ESP/EFI/BOOT/grubx64.efi"
+# maze: shim -> systemd-boot menu in \EFI\maze (maze-secureboot >= 3.0);
+# legacy: shim -> one UKI copied to EFI/BOOT/grubx64.efi.
+LAYOUT="$(maze_boot_layout)"
+MAZE_DIR="$ESP/EFI/maze"
+SDBOOT="$MAZE_DIR/grubx64.efi"
 
 # Is this machine actually managed by maze-secureboot? The per-machine MOK key
 # is what the installer generates and everything else hangs off; without it
@@ -175,7 +179,8 @@ fi
 # also matches a 17.0.1-arch1-1 image, so the version inside the image (.uname)
 # has the last word whenever it can be read.
 uki_for() {
-    for _f in "$ESP"/EFI/Linux/*"$1".efi; do
+    # <token>-<kver>.efi, or with the boot-counting suffix: <token>-<kver>+2-1.efi
+    for _f in "$ESP"/EFI/Linux/*"$1".efi "$ESP"/EFI/Linux/*"$1"+*.efi; do
         [ -f "$_f" ] || continue
         if command -v objcopy >/dev/null 2>&1; then
             _uu="$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null \
@@ -198,6 +203,79 @@ for _k in $KERNELS; do
     fi
 done
 
+if [ "$LAYOUT" = maze ]; then
+# --- 3) the boot menu: shim -> systemd-boot -> every kernel ------------------
+if [ ! -s "$SDBOOT" ]; then
+    bad "Boot menu missing: $SDBOOT" \
+        "shim starts this file (systemd-boot) and nothing else; without it the machine will not boot." \
+        "sudo maze-sb-sign --force-bootloader"
+elif [ ! -r "$CRT" ]; then
+    ok "Boot menu present (systemd-boot)"
+elif ! command -v sbverify >/dev/null 2>&1; then
+    skip "sbverify missing - boot menu signature not checked (pacman -S sbsigntools)"
+elif maze_signed_by "$SDBOOT" "$CRT"; then
+    ok "Boot menu (systemd-boot) is signed with the machine MOK key"
+else
+    bad "Boot menu signature does not verify" \
+        "With Secure Boot enabled shim will refuse it." \
+        "sudo maze-sb-sign --force-bootloader"
+fi
+
+TARGET="$(maze_boot_kver "$ESP" || true)"
+if [ -z "$TARGET" ]; then
+    skip "No default-kernel marker - the boot menu starts the newest kernel"
+elif [ ! -f "/usr/lib/modules/$TARGET/vmlinuz" ]; then
+    bad "The default kernel is not installed: $TARGET" \
+        "Its modules are gone. The machine boots and cannot load a single module." \
+        "sudo maze-sb-sign"
+else
+    ok "Default kernel in the boot menu: $TARGET"
+fi
+
+if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
+    _unsigned=""
+    for _f in "$ESP"/EFI/Linux/*.efi; do
+        [ -f "$_f" ] || continue
+        maze_signed_by "$_f" "$CRT" || _unsigned="$_unsigned ${_f##*/}"
+    done
+    if [ -n "$_unsigned" ]; then
+        bad "Kernel images not signed with the machine key:$_unsigned" \
+            "shim refuses them: choosing them in the boot menu fails with Secure Boot on." \
+            "sudo maze-sb-sign"
+    else
+        ok "Every kernel in the boot menu is signed with the machine key"
+    fi
+fi
+
+# Boot counting: a kernel that fails to start /etc/kernel/tries times in a row
+# is skipped by the menu (maze-boot-good.service says when a start succeeded).
+_tries="$(tr -d '[:space:]' < /etc/kernel/tries 2>/dev/null || true)"
+if [ -n "$_tries" ] && systemctl is-enabled --quiet maze-boot-good.service 2>/dev/null; then
+    ok "Automatic fallback: a kernel that fails $_tries starts in a row is skipped"
+else
+    skip "Automatic fallback is off (/etc/kernel/tries or maze-boot-good.service)"
+    say "          Turn it on with:  sudo pacman -S maze-secureboot && sudo systemctl enable maze-boot-good.service"
+fi
+for _f in "$ESP"/EFI/Linux/*+0-*.efi; do
+    [ -f "$_f" ] || continue
+    _bk="$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null | tr -d '\0' | tr -d '[:space:]')"
+    note "Kernel ${_bk:-${_f##*/}} failed to start ${_tries:-3} times in a row; the boot menu starts another kernel" \
+         "Once it is fixed (or if the failures were power cuts), give it new tries:" \
+         "sudo maze-sb-sign --retry-kernels"
+done
+for _d in /usr/lib/modules/.maze-kept/*/; do
+    [ -d "$_d" ] || continue
+    _kk="${_d%/}"; _kk="${_kk##*/}"
+    if uki_for "$_kk" >/dev/null; then
+        ok "Previous kernel kept as a way back: $_kk (in the boot menu)"
+    fi
+done
+if [ -d /usr/lib/modules/.maze-keep ] && ls /usr/lib/modules/.maze-keep/*/modules.dep >/dev/null 2>&1; then
+    note "A kernel update did not finish (its old modules are still set aside)" \
+         "The machine still starts: the kept modules are used for that kernel." \
+         "sudo pacman -Syu"
+fi
+else
 # --- 3) grubx64.efi points at a kernel that can actually run ----------------
 # The real killer: pacman deletes /usr/lib/modules/<old> on a kernel upgrade but
 # nothing removes the old UKI, so a boot image for a kernel with no modules on
@@ -256,6 +334,8 @@ else
     fi
 fi
 
+fi # legacy section 3
+
 # --- 3b) NVIDIA: the boot kernel has the driver nouveau was traded for ------
 # nvidia-utils blacklists nouveau, so a boot kernel without the DKMS-built
 # nvidia module comes up with no driver for the card (black screen when the
@@ -283,13 +363,15 @@ fi
 
 # --- 4) signature -----------------------------------------------------------
 
-if [ ! -r "$CRT" ]; then
+if [ "$LAYOUT" = maze ]; then
+    : # signatures of the menu and of every kernel are checked in 3)
+elif [ ! -r "$CRT" ]; then
     skip "No MOK certificate - this machine was not set up for Secure Boot"
 elif [ ! -s "$GRUB" ]; then
     : # already reported above
 elif ! command -v sbverify >/dev/null 2>&1; then
     skip "sbverify missing - signature not checked (pacman -S sbsigntools)"
-elif sbverify --cert "$CRT" "$GRUB" >/dev/null 2>&1; then
+elif maze_signed_by "$GRUB" "$CRT"; then
     ok "grubx64.efi is signed with the machine MOK key"
 else
     bad "grubx64.efi signature does not verify" \
@@ -303,6 +385,7 @@ fi
 # ($KEYDIR/shimx64.efi) and, while it is on trial, the packaged one. See
 # "Which shim goes on the ESP" in maze-sb-sign.
 SHIM="$ESP/EFI/BOOT/BOOTX64.EFI"
+[ "$LAYOUT" = maze ] && SHIM="$MAZE_DIR/shimx64.efi"
 SHIM_LKG="$KEYDIR/shimx64.efi"
 SHIM_PKG=/usr/share/shim-signed/shimx64.efi
 RECO_SHIM="$ESP/EFI/maze-recovery/BOOTX64.EFI"
@@ -338,15 +421,20 @@ elif [ ! -s "$SHIM" ]; then
         "sudo maze-sb-sign --force-bootloader"
 elif [ -r "$SHIM_LKG" ] && ! cmp -s "$SHIM_LKG" "$SHIM" \
      && ! { [ -r "$SHIM_PKG" ] && cmp -s "$SHIM_PKG" "$SHIM"; }; then
-    bad "BOOTX64.EFI is not the expected shim binary" \
+    bad "${SHIM##*/} is not the expected shim binary" \
         "'bootctl update' may have overwritten it with an unsigned systemd-boot." \
         "sudo maze-sb-sign --force-bootloader"
 else
-    if [ -r "$KEYDIR/shim-pending" ] && [ -r "$SHIM_PKG" ] && cmp -s "$SHIM_PKG" "$SHIM"; then
-        ok "shim in place (BOOTX64.EFI) - a new shim is on trial; the recovery entry keeps the previous one"
+    _pk=""
+    [ -r "$KEYDIR/shim-pending" ] && read -r _ _ _pk _ < "$KEYDIR/shim-pending" 2>/dev/null || true
+    if [ "$_pk" = once ] && [ -s "$ESP/EFI/maze-trial/BOOTX64.EFI" ]; then
+        ok "shim in place (${SHIM#"$ESP"/}) - a new shim will be tried once on the next start"
+        say "          If it does not start, the start after that uses the current shim; nothing to do."
+    elif [ -r "$KEYDIR/shim-pending" ] && [ -r "$SHIM_PKG" ] && cmp -s "$SHIM_PKG" "$SHIM"; then
+        ok "shim in place (${SHIM#"$ESP"/}) - a new shim is on trial; the recovery entry keeps the previous one"
         say "          It becomes the default after one reboot with Secure Boot on."
     else
-        ok "shim in place (BOOTX64.EFI)"
+        ok "shim in place (${SHIM#"$ESP"/})"
     fi
     if [ -s "$KEYDIR/shim-rejected" ] && [ -r "$SHIM_PKG" ] && ! cmp -s "$SHIM_PKG" "$SHIM"; then
         note "The packaged shim failed its trial boot here, so the previous one is still in use" \
@@ -361,7 +449,7 @@ fi
 # running system changing — so this is checked against the firmware's own list.
 if [ -r "$CRT" ] && [ -s "$SHIM" ] && [ -n "$(fw_revocations)" ]; then
     if _rv="$(fw_revoked "$SHIM")"; then
-        bad "shim in EFI/BOOT is revoked by this firmware ($_rv)" \
+        bad "shim ${SHIM#"$ESP"/} is revoked by this firmware ($_rv)" \
             "With Secure Boot on the firmware will refuse it: the machine will not start." \
             "sudo pacman -Syu shim-signed && sudo maze-sb-sign --force-bootloader"
     else
@@ -384,6 +472,17 @@ elif [ ! -r "$KEYDIR/MOK.cer" ]; then
     skip "No MOK.cer - enrolment state not verified"
 elif mokutil --test-key "$KEYDIR/MOK.cer" 2>/dev/null | grep -qi 'already enrolled'; then
     ok "Secure Boot is on and the machine key is enrolled"
+elif [ "$(tail -c +5 /sys/firmware/efi/efivars/MokSBStateRT-605dab50-e046-4300-abb6-3dd810dd8b23 2>/dev/null \
+          | od -An -tu1 -N1 | tr -d '[:space:]')" = 1 ]; then
+    # `mokutil --disable-validation`: shim starts anything, so the key not
+    # being enrolled breaks nothing — this machine starts. Reporting it as a
+    # FAIL raised the boot-unsafe flag and held off every shutdown on a
+    # machine that boots fine. It is a protection that is off, not a boot
+    # that will fail.
+    note "Shim's signature checks are turned off (mokutil --disable-validation)" \
+         "This machine starts, but Secure Boot does not protect what it starts." \
+         "To turn them back on: sudo mokutil --import $KEYDIR/MOK.cer && sudo mokutil --enable-validation" \
+         "(both are confirmed once in the blue MokManager screen on the next start)"
 else
     bad "Secure Boot is on but the MOK is not enrolled" \
         "The firmware will not trust the signed image; boot lands in MokManager." \
@@ -660,6 +759,10 @@ for _f in /etc/pacman.d/hooks/85-maze-kernel-install.hook \
           /etc/systemd/system/maze-boot-guard.path \
           /etc/systemd/system/maze-boot-check.service \
           /etc/systemd/system/maze-boot-check.timer \
+          /etc/systemd/system/maze-boot-good.service \
+          /etc/systemd/system/maze-kept-kernel.service \
+          /etc/pacman.d/hooks/05-maze-keep-kernel.hook \
+          /etc/pacman.d/hooks/10-maze-keep-kernel.hook \
           /etc/systemd/system/emergency.service.d/10-maze-sulogin.conf \
           /etc/systemd/system/rescue.service.d/10-maze-sulogin.conf \
           /etc/systemd/system/systemd-boot-update.service.d/99-maze-resign.conf; do
@@ -678,6 +781,41 @@ else
     ok "Packaged hooks and units are not shadowed"
 fi
 
+if [ "$LAYOUT" = maze ]; then
+# --- 12) the firmware starts the menu ----------------------------------------
+_kernels_n=0
+for _d in /usr/lib/modules/*/; do
+    [ -f "${_d}vmlinuz" ] && _kernels_n=$((_kernels_n + 1))
+done
+if [ "$_kernels_n" -lt 2 ]; then
+    skip "Only one kernel installed - the boot menu has no second kernel to fall back to"
+    say "          A second kernel is the cheapest insurance there is:"
+    say "            sudo pacman -S linux-lts linux-lts-headers"
+else
+    ok "Every installed kernel can be chosen in the boot menu (press Space at start)"
+fi
+if ! command -v efibootmgr >/dev/null 2>&1 || [ ! -d /sys/firmware/efi/efivars ]; then
+    skip "Could not read the firmware boot entries"
+else
+    _ev="$(efibootmgr -v 2>/dev/null | tr 'A-Z' 'a-z')"
+    if printf '%s\n' "$_ev" | grep -F 'maze linux	' | grep -Fq '\efi\maze\shimx64.efi'; then
+        ok "Firmware entry \"Maze Linux\" starts \\EFI\\maze\\shimx64.efi"
+    elif [ -s "$ESP/EFI/BOOT/BOOTX64.EFI" ] && [ -e "$ESP/EFI/BOOT/.maze" ]; then
+        skip "No \"Maze Linux\" firmware entry - the machine starts through the removable path EFI/BOOT"
+        say "          Add it with:  sudo maze-sb-sign"
+    else
+        bad "No firmware entry starts Maze Linux" \
+            "Neither a \"Maze Linux\" entry nor the removable path EFI/BOOT leads to \\EFI\\maze." \
+            "sudo maze-sb-sign"
+    fi
+    if printf '%s\n' "$_ev" | grep -F 'maze linux (no shim, secure boot off)' | grep -Fq '\efi\maze\grubx64.efi'; then
+        ok "No-shim fallback entry present - boots with Secure Boot disabled if shim ever fails"
+    else
+        skip "No no-shim fallback entry - if shim breaks, disabling Secure Boot will not help"
+        say "          Add it with:  sudo maze-sb-sign"
+    fi
+fi
+else
 # --- 12) is there a way back if the boot kernel fails? -----------------------
 # maze-meta installs a second kernel so a bad update is not a live-USB job, but
 # shim chainloads exactly one image and firmware cannot load a MOK-signed file
@@ -713,7 +851,7 @@ else
         bad "Recovery image is for kernel $_rk, which is no longer installed" \
             "Selecting it would boot a kernel with no modules." \
             "sudo maze-sb-sign"
-    elif ! sbverify --cert "$CRT" "$_reco_img" >/dev/null 2>&1; then
+    elif ! maze_signed_by "$_reco_img" "$CRT"; then
         bad "Recovery image is not signed with the machine MOK key" \
             "shim would refuse it, so the entry is a dead end." \
             "sudo maze-sb-sign"
@@ -747,6 +885,15 @@ else
     skip "No no-shim fallback entry - if shim breaks, disabling Secure Boot will not help"
     say "          Add it with:  sudo maze-sb-sign"
 fi
+# Machines from before 3.0: say what the move to the boot menu is waiting for.
+if [ -r "$KEYDIR/layout-rejected" ]; then
+    note "This machine stays on the pre-3.0 boot chain: the boot menu trial did not succeed" \
+         "($(cat "$KEYDIR/layout-rejected" 2>/dev/null)). To try it again:" \
+         "sudo maze-sb-sign --retry-boot-menu"
+elif [ -r "$KEYDIR/layout-pending" ]; then
+    skip "The new boot menu is tried once on the next start (falls back by itself)"
+fi
+fi # legacy sections 12-13
 
 # --- verdict ----------------------------------------------------------------
 

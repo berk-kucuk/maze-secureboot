@@ -65,18 +65,13 @@ for _t in mokutil openssl sbsign sbverify sbattach flock; do
 done
 [ -x "$SIGNER" ] || die "$SIGNER is missing"
 
+. /usr/lib/maze-secureboot/esp.sh
 if [ -z "$ESP" ]; then
-    ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
-    if [ -z "${ESP:-}" ] || [ ! -d "$ESP/EFI" ]; then
-        ESP=""
-        for _c in /efi /boot /boot/efi; do
-            if [ -d "$_c/EFI" ]; then ESP="$_c"; break; fi
-        done
-    fi
+    ESP="$(maze_find_esp || true)"
 fi
 [ -d "$ESP/EFI" ] || die "no EFI directory under '$ESP' (pass the ESP mount point as the 2nd argument)"
 
-state() { tr -d '[:space:]' < "$STATE" 2>/dev/null || true; }
+state() { tr -d '[:space:]' 2>/dev/null < "$STATE" || true; }
 set_state() { ( umask 077; printf '%s\n' "$1" > "$STATE.tmp" ) && mv -f "$STATE.tmp" "$STATE"; }
 boot_id() { tr -d '[:space:]' < /proc/sys/kernel/random/boot_id 2>/dev/null || true; }
 
@@ -98,7 +93,9 @@ any_pending() {
 }
 
 # --- signatures ----------------------------------------------------------------
-verifies() { (sbverify --cert "$2" "$1") >/dev/null 2>&1; }
+# See sbcheck.sh: `sbverify --cert` alone accepts foreign signature chains.
+. /usr/lib/maze-secureboot/sbcheck.sh
+verifies() { maze_signed_by "$1" "$2"; }
 signature_count() { (sbverify --list "$1") 2>/dev/null | grep -c '^signature [0-9]' || true; }
 strip_signatures() {
     _ss_n=0
@@ -112,7 +109,7 @@ strip_signatures() {
 
 # Everything shim can be pointed at that maze-sb-sign signs. BOOTX64.EFI and
 # mmx64.efi are shim and MokManager themselves — Microsoft-signed, not ours.
-BOOT_FILES='EFI/Linux/*.efi EFI/BOOT/grubx64.efi EFI/BOOT/grubx64.efi.maze-prev EFI/maze-recovery/grubx64.efi'
+BOOT_FILES='EFI/Linux/*.efi EFI/maze/grubx64.efi EFI/maze-trial/grubx64.efi EFI/BOOT/grubx64.efi EFI/BOOT/grubx64.efi.maze-prev EFI/maze-recovery/grubx64.efi'
 
 # Re-sign one image from the key FROM to the key TO, keeping ONLY the new
 # signature (sbsign appends, so the old signatures are stripped first). The
@@ -324,14 +321,18 @@ do_request_delete() {
             fi
         done
     done
-    for _rd_f in "$ESP/EFI/BOOT/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi.maze-prev" "$ESP/EFI/maze-recovery/grubx64.efi"; do
+    for _rd_f in "$ESP/EFI/maze/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi" "$ESP/EFI/BOOT/grubx64.efi.maze-prev" "$ESP/EFI/maze-recovery/grubx64.efi"; do
         [ -f "$_rd_f" ] || continue
+        # EFI/BOOT may belong to another system on a shared ESP (3.0 layout).
+        [ "$_rd_f" = "$ESP/EFI/BOOT/grubx64.efi" ] && [ "$(maze_boot_layout)" = maze ] \
+            && [ ! -e "$ESP/EFI/BOOT/.maze" ] && continue
         if ! verifies "$_rd_f" "$CRT"; then
             warn "not signed with the NEW key: ${_rd_f#"$ESP"/}"
             _rd_bad=1
         fi
     done
-    [ -f "$ESP/EFI/BOOT/grubx64.efi" ] || { warn "EFI/BOOT/grubx64.efi is missing"; _rd_bad=1; }
+    [ -f "$ESP/EFI/maze/grubx64.efi" ] || [ -f "$ESP/EFI/BOOT/grubx64.efi" ] \
+        || { warn "no boot image (EFI/maze/grubx64.efi or EFI/BOOT/grubx64.efi)"; _rd_bad=1; }
     [ "$_rd_bad" = 0 ] || die "not removing the old key until every boot image is signed with the new one only (free ESP space, run '$SELF continue' again)"
 
     _rd_mods="$(old_signed_modules "$ROT/old.crt")"

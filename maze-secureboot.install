@@ -34,7 +34,7 @@ _OLD_UNITS="maze-sb-resign.service maze-sb-resign.path"
 
 # Everything the preset enables. Kept separate from _OLD_UNITS, which is only
 # about the /etc copies an old installer left behind.
-_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path maze-splash-sync.service"
+_UNITS="maze-sb-resign.service maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path maze-splash-sync.service maze-boot-good.service maze-kept-kernel.service"
 
 _SHIM_MARK="# maze-secureboot-compat-shim"
 
@@ -297,14 +297,17 @@ post_upgrade() {
     if [ -d /run/systemd/system ]; then
         systemctl start --no-block maze-sb-resign.service >/dev/null 2>&1 || true
     fi
-    echo ">> maze-secureboot: if a second kernel is installed, the re-sign now also"
-    echo ">>   builds a recovery boot entry for it under EFI/maze-recovery and adds"
-    echo ">>   it to the firmware boot menu. Pick 'Maze Linux (recovery kernel)'"
-    echo ">>   from the boot menu (F12 on most machines) when the normal one fails."
+    if [ -n "${2:-}" ] && [ "$(vercmp "$2" 3.0.0-1 2>/dev/null || echo 0)" -lt 0 ] 2>/dev/null; then
+        echo ">> maze-secureboot 3.0: Maze now starts through a boot menu (systemd-boot) that lists"
+        echo ">>   every installed kernel. A new kernel that fails to start 3 times in a row is"
+        echo ">>   skipped automatically, and the previous version of an updated kernel is kept."
+        echo ">>   The new menu is tried ONCE on the next restart; if it does not come up, the"
+        echo ">>   restart after that uses the current boot chain as before. Nothing to do."
+        echo ">>   To see the menu: press Space right after the firmware logo."
+    fi
     echo ">> maze-secureboot: if shim itself ever stops working, disable Secure Boot in"
-    echo ">>   the firmware and pick 'Maze Linux (no shim, Secure Boot off)' instead —"
-    echo ">>   it starts the kernel image directly, without shim."
-    echo ">>   Verify it with: sudo maze-boot-check"
+    echo ">>   the firmware and pick 'Maze Linux (no shim, Secure Boot off)' instead."
+    echo ">>   Verify the boot chain with: sudo maze-boot-check"
     # 2.1.0: the password-less emergency shell is decided per boot now.
     if [ -x /usr/lib/systemd/system-generators/maze-sulogin-generator ]; then
         case "$(/usr/lib/systemd/system-generators/maze-sulogin-generator --status 2>/dev/null)" in
