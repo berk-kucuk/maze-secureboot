@@ -922,31 +922,53 @@ GRUB="$BOOTDIR/grubx64.efi"
 # Selecting by version removes the guesswork, and the modules-on-disk check
 # below turns the silent brick into a loud, actionable failure.
 
-# Newest kernel that has both modules and an image on disk. A previous version
-# kept after an upgrade (.maze-kept, see keep-kernel) is a way back, never the
-# default.
-newest_kver() {
-    for _d in /usr/lib/modules/*/; do
-        [ -f "${_d}vmlinuz" ] || continue
-        [ -e "${_d}.maze-kept" ] && continue
-        _k="${_d%/}"
-        printf '%s\n' "${_k##*/}"
-    done | sort -V | tail -1
+# The kept previous version of a kernel (keep-kernel) shows up as
+# /usr/lib/modules/<kver> while it runs: its modules are bind-mounted there from
+# /usr/lib/modules/.maze-kept. It is a way back, never the default. (A snapshot
+# of an upgrade that was cut off, .maze-keep, is different: there the mounted
+# kernel is the one the machine has, and it stays eligible.)
+is_kept_mount() { # /usr/lib/modules/<kver>, no trailing slash
+    mountpoint -q "$1" 2>/dev/null || return 1
+    [ "$1" -ef "/usr/lib/modules/.maze-kept/${1##*/}" ]
 }
 
-# uname-style version directory for an installed pkgbase (linux, linux-lts, …).
-kver_for_pkgbase() {
-    for _p in /usr/lib/modules/*/pkgbase; do
-        [ -r "$_p" ] || continue
-        [ "$(cat "$_p")" = "$1" ] || continue
-        _d="${_p%/pkgbase}"
-        [ -f "$_d/vmlinuz" ] || continue
-        [ -e "$_d/.maze-kept" ] && continue
+# Installed kernel versions (modules and an image on disk), one per line,
+# kept previous versions left out.
+installed_kvers() {
+    for _d in /usr/lib/modules/*/; do
+        [ -f "${_d}vmlinuz" ] || continue
         _d="${_d%/}"
+        is_kept_mount "$_d" && continue
         printf '%s\n' "${_d##*/}"
-        return 0
     done
-    return 1
+}
+
+# Newest installed kernel. Only when nothing else is left does a running kept
+# version count, so the run still has a kernel to sign for.
+newest_kver() {
+    _nk="$(installed_kvers | sort -V | tail -1)"
+    if [ -z "$_nk" ]; then
+        _nk="$(for _d in /usr/lib/modules/*/; do
+                   [ -f "${_d}vmlinuz" ] || continue
+                   _d="${_d%/}"; printf '%s\n' "${_d##*/}"
+               done | sort -V | tail -1)"
+    fi
+    printf '%s\n' "$_nk"
+}
+
+# uname-style version directory for an installed pkgbase (linux, linux-lts, …):
+# the newest one, never a kept previous version (which shares the pkgbase).
+kver_for_pkgbase() {
+    _kp="$(for _p in /usr/lib/modules/*/pkgbase; do
+               [ -r "$_p" ] || continue
+               [ "$(cat "$_p")" = "$1" ] || continue
+               _d="${_p%/pkgbase}"
+               [ -f "$_d/vmlinuz" ] || continue
+               is_kept_mount "$_d" && continue
+               printf '%s\n' "${_d##*/}"
+           done | sort -V | tail -1)"
+    [ -n "$_kp" ] || return 1
+    printf '%s\n' "$_kp"
 }
 
 # The kernel-install UKI for a version, named <entry-token>-<kver>.efi. If the
@@ -1047,10 +1069,7 @@ nv_module_for() { modinfo -k "$1" -n nvidia >/dev/null 2>&1; }
 if [ -n "$TARGET_KVER" ] && [ -f /usr/lib/modprobe.d/nvidia-utils.conf ] \
    && command -v modinfo >/dev/null 2>&1 && ! nv_module_for "$TARGET_KVER"; then
     _nv_alt=""
-    for _k in $(for _d in /usr/lib/modules/*/; do
-                    [ -f "${_d}vmlinuz" ] || continue
-                    _d="${_d%/}"; printf '%s\n' "${_d##*/}"
-                done | sort -rV); do
+    for _k in $(installed_kvers | sort -rV); do
         [ "$_k" = "$TARGET_KVER" ] && continue
         nv_module_for "$_k" || continue
         _nv_uki="$(find_uki "$_k" || true)"
@@ -1113,6 +1132,9 @@ prune_stale_ukis() {
         [ -d "/usr/lib/modules/.maze-kept/$_kv" ] && continue
         [ -d "/usr/lib/modules/.maze-keep/$_kv" ] && continue
         [ "$_kv" = "$(uname -r)" ] && continue
+        # EFI/Linux is shared with every other system on the ESP: only an
+        # image signed or built here is Maze's to remove (sbcheck.sh).
+        maze_uki_ours "$_f" "$CRT" "$TRUST_DB" || continue
         if rm -f "$_f"; then
             echo "maze-sb-sign: removed stale UKI ${_b}.efi (kernel $_kv is not installed)"
         fi
@@ -1137,11 +1159,22 @@ uki_kb_max() {
 }
 esp_kb_free() { df -Pk "$ESP" 2>/dev/null | awk 'NR==2 {print $4}'; }
 drop_kept_kernel() { # kver, reason
-    [ "$1" = "$(uname -r)" ] && return 1            # never the running kernel
+    if [ "$1" = "$(uname -r)" ]; then               # never the running kernel
+        if [ "$drop_kept" = 1 ]; then
+            echo "maze-sb-sign: NOTE - kernel $1 is running from its kept copy, so it stays. To install it again:" >&2
+            echo "maze-sb-sign:   sudo pacman -U --overwrite '/usr/lib/modules/$1/*' <its package file>" >&2
+        fi
+        return 1
+    fi
     rm -rf "${KEPT_DIR:?}/$1" || return 1
     for _f in "$ESP"/EFI/Linux/*.efi; do
         [ -f "$_f" ] || continue
-        [ "$(uki_uname "$_f" || true)" = "$1" ] && rm -f "$_f"
+        [ "$(uki_uname "$_f" || true)" = "$1" ] || continue
+        # Installed again meanwhile, or another system's image of the same
+        # version: not the kept version's to take away.
+        [ -f "/usr/lib/modules/$1/vmlinuz" ] && continue
+        maze_uki_ours "$_f" "$CRT" "$TRUST_DB" || continue
+        rm -f "$_f"
     done
     echo "maze-sb-sign: removed the kept kernel $1 ($2)"
 }
@@ -1180,6 +1213,7 @@ TRIES="$(tr -d '[:space:]' < /etc/kernel/tries 2>/dev/null || true)"
 case "$TRIES" in ''|*[!0-9]*) TRIES=3 ;; esac
 for _f in "$ESP"/EFI/Linux/*+0-*.efi; do
     [ -f "$_f" ] || continue
+    maze_uki_ours "$_f" "$CRT" "$TRUST_DB" || continue
     _bk="$(uki_uname "$_f" || true)"
     if [ "$retry_kernels" = 1 ]; then
         _nf="${_f%+0-*}+$TRIES.efi"

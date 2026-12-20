@@ -304,7 +304,26 @@ prune meant a run that kept failing could never reclaim the space causing the
 failure — and a full ESP is the obvious way for `sbsign` to fail, so the one
 situation the cleanup existed for was the one where it never ran. UKIs of
 installed kernels are never touched, which is what makes a second kernel (and
-the pin) work.
+the pin) work. Only images this install signed or built are pruned:
+`EFI/Linux` is shared with every other system on the ESP, and another Linux's
+UKIs there are left alone (and not reported as broken by `maze-boot-check`).
+
+### The kept previous kernel
+
+`keep-kernel` keeps the version a kernel upgrade replaced in
+`/usr/lib/modules/.maze-kept/<kver>`; picked from the boot menu, its modules
+are bind-mounted onto `/usr/lib/modules/<kver>`. It is never the default, even
+while it runs. To install that exact version again while running it, pacman
+needs to be told the mounted files may be replaced (it checks for conflicts
+before any hook can step aside):
+
+```bash
+sudo pacman -U --overwrite '/usr/lib/modules/<kver>/*' /var/cache/pacman/pkg/linux-<version>-x86_64.pkg.tar.zst
+```
+
+The next `settle` turns the kept copy into the real module tree. A mounted
+copy — the kept version, or the snapshot of an upgrade that was cut off — is
+never deleted or snapshotted over while it is in use.
 
 ## Still not handled
 

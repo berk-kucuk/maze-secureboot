@@ -40,3 +40,26 @@ maze_signed_by() {
     rm -rf "$_msb_d"
     return 1
 }
+
+# maze_uki_ours IMAGE CERT [TRUST_DB]
+#   True when IMAGE in EFI/Linux is one of THIS Maze install's boot images:
+#   signed with CERT's key, or a build kernel-install made here (its sha256 is
+#   in the trust list) that is not signed yet.
+#
+#   EFI/Linux is shared by every system on the ESP (Boot Loader Spec): another
+#   Linux puts its UKIs there too. Those are neither pruned, nor dropped, nor
+#   reported as broken Maze images — the file name cannot tell them apart (the
+#   entry token can be a machine id, an image id or the distribution's ID), the
+#   signature and the build record can.
+maze_uki_ours() {
+    [ -f "$1" ] || return 1
+    _mo_db="${3:-/var/lib/maze-secureboot/trusted-ukis}"
+    if [ -s "$_mo_db" ]; then
+        _mo_s="$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1)"
+        if [ -n "$_mo_s" ] && awk -v s="$_mo_s" '$1 == s { f = 1 } END { exit !f }' "$_mo_db" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    maze_signed_by "$1" "$2"
+}
+

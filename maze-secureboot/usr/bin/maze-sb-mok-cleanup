@@ -142,9 +142,29 @@ fi
 . /usr/lib/maze-secureboot/esp.sh
 [ -n "$ESP" ] || ESP="$(maze_find_esp || true)"
 [ -n "$ESP" ] && [ -d "$ESP/EFI" ] || die "no ESP found (pass its mount point as an argument)"
+# Certificate subjects of the keys about to be removed, in sbverify's notation.
+: > "$TMP/doomed-subjects"
+for f in $DOOMED; do
+    _ds="$(openssl x509 -inform DER -in "$f" -noout -subject -nameopt compat 2>/dev/null | sed 's/^subject= *//')"
+    [ -n "$_ds" ] && printf ' - subject: %s\n' "$_ds" >> "$TMP/doomed-subjects"
+done
+# True when IMAGE carries a signature made with one of those keys.
+signed_with_doomed() {
+    [ -s "$TMP/doomed-subjects" ] || return 1
+    (sbverify --list "$1") 2>/dev/null | grep -Fxq -f "$TMP/doomed-subjects"
+}
+
 bad=0
 for img in "$ESP/EFI/maze/grubx64.efi" "$ESP"/EFI/Linux/*.efi "$ESP/EFI/BOOT/grubx64.efi" "$ESP/EFI/maze-recovery/grubx64.efi"; do
     [ -f "$img" ] || continue
+    # EFI/Linux is shared: another system's kernels there are not ours to
+    # vouch for. Anything built here, or signed with a key this run removes
+    # (the live-ISO key), still has to verify with this machine's key.
+    case "$img" in
+        "$ESP"/EFI/Linux/*)
+            maze_uki_ours "$img" "$CRT" "$KEYDIR/trusted-ukis" \
+                || signed_with_doomed "$img" || continue ;;
+    esac
     # EFI/BOOT may belong to another system on a shared ESP (3.0 layout).
     [ "$img" = "$ESP/EFI/BOOT/grubx64.efi" ] && [ "$(maze_boot_layout)" = maze ] \
         && [ ! -e "$ESP/EFI/BOOT/.maze" ] && continue

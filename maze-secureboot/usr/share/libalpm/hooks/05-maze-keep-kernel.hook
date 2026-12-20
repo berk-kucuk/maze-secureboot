@@ -1,9 +1,12 @@
 # Managed by Maze Linux (maze-secureboot).
 # Before a kernel package is upgraded: hard-link its modules aside, so the
 # version being replaced stays bootable (see /usr/lib/maze-secureboot/keep-kernel).
+# Also on removal: a kept copy mounted for a version pacman still lists must
+# be stepped aside before pacman deletes that version's files through it.
 [Trigger]
 Type = Package
 Operation = Upgrade
+Operation = Remove
 Target = linux
 Target = linux-lts
 Target = linux-zen

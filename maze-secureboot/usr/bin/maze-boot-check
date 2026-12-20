@@ -235,17 +235,48 @@ else
 fi
 
 if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
-    _unsigned=""
+    _unsigned=""; _foreign=""; _signed_k=" "
     for _f in "$ESP"/EFI/Linux/*.efi; do
         [ -f "$_f" ] || continue
-        maze_signed_by "$_f" "$CRT" || _unsigned="$_unsigned ${_f##*/}"
+        if maze_signed_by "$_f" "$CRT"; then
+            _signed_k="$_signed_k$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null \
+                                   | tr -d '\0' | tr -d '[:space:]') "
+            continue
+        fi
+        # EFI/Linux is shared with other systems on this ESP (another Linux, a
+        # second Maze install with its own key): their images are not Maze's
+        # to sign, and not a reason to hold off a reboot. A build made here
+        # that is not signed is. (An installed kernel whose image is damaged,
+        # or still signed with another key only, is caught just below.)
+        if maze_uki_ours "$_f" "$CRT" "$KEYDIR/trusted-ukis"; then
+            _unsigned="$_unsigned ${_f##*/}"
+        else
+            _foreign="$_foreign ${_f##*/}"
+        fi
     done
+    # Every installed kernel needs an image signed with this machine's key; a
+    # damaged one, or another system's image of the same version, is no
+    # replacement for it.
+    if command -v objcopy >/dev/null 2>&1; then
+        for _k in $KERNELS; do
+            case "$_signed_k" in *" $_k "*) continue ;; esac
+            uki_for "$_k" >/dev/null || continue     # "UKI missing" said it already
+            bad "No boot image signed with the machine key for kernel $_k" \
+                "With Secure Boot on the boot menu cannot start this kernel." \
+                "sudo kernel-install add $_k /usr/lib/modules/$_k/vmlinuz && sudo maze-sb-sign"
+        done
+    fi
     if [ -n "$_unsigned" ]; then
         bad "Kernel images not signed with the machine key:$_unsigned" \
             "shim refuses them: choosing them in the boot menu fails with Secure Boot on." \
             "sudo maze-sb-sign"
     else
         ok "Every kernel in the boot menu is signed with the machine key"
+    fi
+    if [ -n "$_foreign" ]; then
+        note "Boot images in EFI/Linux that this Maze install did not build or sign:$_foreign" \
+             "Another system on this disk can keep its kernels there; they are left alone." \
+             "With Secure Boot on, the boot menu cannot start them. If you did not put them there, look into it."
     fi
 fi
 
@@ -260,6 +291,7 @@ else
 fi
 for _f in "$ESP"/EFI/Linux/*+0-*.efi; do
     [ -f "$_f" ] || continue
+    maze_uki_ours "$_f" "$CRT" "$KEYDIR/trusted-ukis" || continue
     _bk="$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null | tr -d '\0' | tr -d '[:space:]')"
     note "Kernel ${_bk:-${_f##*/}} failed to start ${_tries:-3} times in a row; the boot menu starts another kernel" \
          "Once it is fixed (or if the failures were power cuts), give it new tries:" \
@@ -272,6 +304,13 @@ for _d in /usr/lib/modules/.maze-kept/*/; do
         ok "Previous kernel kept as a way back: $_kk (in the boot menu)"
     fi
 done
+_rk="$(uname -r)"
+if mountpoint -q "/usr/lib/modules/$_rk" 2>/dev/null \
+   && [ "/usr/lib/modules/$_rk" -ef "/usr/lib/modules/.maze-kept/$_rk" ]; then
+    note "Running the kept previous kernel $_rk (its modules come from the kept copy)" \
+         "The boot menu still starts the default kernel next time. To install $_rk again for good:" \
+         "sudo pacman -U --overwrite '/usr/lib/modules/$_rk/*' <its package file in /var/cache/pacman/pkg>"
+fi
 if [ -d /usr/lib/modules/.maze-keep ] && ls /usr/lib/modules/.maze-keep/*/modules.dep >/dev/null 2>&1; then
     note "A kernel update did not finish (its old modules are still set aside)" \
          "The machine still starts: the kept modules are used for that kernel." \
