@@ -42,7 +42,7 @@
 
 pkgname=maze-secureboot
 pkgver=3.0.0
-pkgrel=11
+pkgrel=12
 pkgdesc="Maze Linux Secure Boot chain — UKI rebuild, MOK signing, and a boot-chain check that blocks unsafe reboots"
 arch=('any')
 url="https://mazelinux.berkkucukk.com.tr"

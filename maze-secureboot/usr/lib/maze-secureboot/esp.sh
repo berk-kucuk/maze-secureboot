@@ -60,6 +60,6 @@ maze_boot_uki() { # esp kver
 # "maze" (shim -> systemd-boot menu in \EFI\maze) or "legacy" (shim -> one UKI
 # as EFI/BOOT/grubx64.efi, before maze-secureboot 3.0). Root only.
 maze_boot_layout() {
-    _bl="$(tr -d '[:space:]' < /var/lib/maze-secureboot/layout 2>/dev/null)"
+    _bl="$(tr -d '[:space:]' 2>/dev/null < /var/lib/maze-secureboot/layout)"
     case "$_bl" in maze|legacy) printf '%s\n' "$_bl" ;; *) printf 'legacy\n' ;; esac
 }

@@ -1325,8 +1325,10 @@ sign_sdboot() {
 }
 
 entry_token() {
-    tr -d '[:space:]' < /etc/kernel/entry-token 2>/dev/null \
-        || tr -d '[:space:]' < /etc/machine-id 2>/dev/null || true
+    # 2>/dev/null comes first: a missing file is normal here, and the shell
+    # reports it before a redirection written after it takes effect.
+    tr -d '[:space:]' 2>/dev/null < /etc/kernel/entry-token \
+        || tr -d '[:space:]' 2>/dev/null < /etc/machine-id || true
 }
 
 # Written once and marked; changes made to it afterwards are kept. A loader.conf
