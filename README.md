@@ -313,7 +313,15 @@ UKIs there are left alone (and not reported as broken by `maze-boot-check`).
 `keep-kernel` keeps the version a kernel upgrade replaced in
 `/usr/lib/modules/.maze-kept/<kver>`; picked from the boot menu, its modules
 are bind-mounted onto `/usr/lib/modules/<kver>`. It is never the default, even
-while it runs. To install that exact version again while running it, pacman
+while it runs.
+
+One version is kept per kernel package, plus the running one: after two kernel
+updates without a restart, the version just replaced has never started this
+machine, so the one that is running stays too. It goes with the first update of
+that kernel after a restart into another version (or earlier, once it is no
+longer running, if the ESP runs short of space).
+
+To install that exact version again while running it, pacman
 needs to be told the mounted files may be replaced (it checks for conflicts
 before any hook can step aside):
 

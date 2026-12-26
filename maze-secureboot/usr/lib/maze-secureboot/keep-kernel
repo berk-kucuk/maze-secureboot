@@ -22,8 +22,13 @@
 #   settle (PostTransaction) — the snapshot of a version that is gone while the
 #          same kernel package is still installed becomes the KEPT previous
 #          version, /usr/lib/modules/.maze-kept/<kver> (one per kernel package;
-#          older kept versions go). Any other snapshot is dropped. A transaction
-#          that never reached this step leaves its snapshot behind on purpose.
+#          older kept versions go). The version that is RUNNING stays as well:
+#          after two updates without a restart, the version just replaced has
+#          never started this machine and the running one is the only proven
+#          way back. It goes with the first update of that kernel after a
+#          restart into another version. Any other snapshot is dropped. A
+#          transaction that never reached this step leaves its snapshot behind
+#          on purpose.
 #   mount  (early boot, maze-kept-kernel.service) — booting a kernel whose
 #          modules are missing: bind-mount the kept version or the snapshot of
 #          a cut-off upgrade onto /usr/lib/modules/<kver> before udev and
@@ -177,6 +182,7 @@ adopt_mounted() {
 }
 
 cmd_settle() {
+    _run="$(uname -r)"
     adopt_mounted
     # Before the snapshot loop, so a copy in use again is seen as mounted.
     remount_released
@@ -201,12 +207,18 @@ cmd_settle() {
                 continue
             fi
             mkdir -p "$KEPT" || continue
-            # One kept version per kernel package: the one just replaced.
+            # One kept version per kernel package: the one just replaced. Plus
+            # the running one, if that is older still (updated twice without a
+            # restart): the only version known to start this machine.
             for _o in "$KEPT"/*/; do
                 [ -d "$_o" ] || continue
                 [ "$(cat "$_o/pkgbase" 2>/dev/null)" = "$_pb" ] || continue
                 _ok="${_o%/}"; _ok="${_ok##*/}"
-                mountpoint -q "$MODDIR/$_ok" 2>/dev/null && continue   # running it right now
+                mountpoint -q "$MODDIR/$_ok" 2>/dev/null && continue   # running from this copy
+                if [ "$_ok" = "$_run" ]; then
+                    say "kept $_pb $_ok as well: it is running, and $_k has not been started since it was installed"
+                    continue
+                fi
                 rm -rf "${_o%/}"
             done
             rm -rf "${KEPT:?}/${_k:?}"
