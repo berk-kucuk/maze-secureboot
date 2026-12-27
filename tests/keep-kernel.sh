@@ -86,6 +86,7 @@ check "kernel package removed: nothing left behind" "" "$(kept)"
 reset; inst linux 7.3.10-arch1-1; inst linux-lts 6.18.71-2-lts; running 7.3.10-arch1-1
 echo linux | sh "$KK" save
 rm -f "$M/7.3.10-arch1-1/vmlinuz" "$M/7.3.10-arch1-1/pkgbase"
+# shellcheck disable=SC2016  # expanded by the script it writes
 printf '#!/bin/sh\n[ "$1" = -Qq ]\n' > "$T/bin/pacman"      # every package still listed
 upgrade linux-lts 6.18.71-2-lts 6.18.72-1-lts
 check "cut-off update: the only modules survive another kernel's update" "x" "$(cat "$M/.maze-keep/7.3.10-arch1-1/vmlinuz" 2>&1)"

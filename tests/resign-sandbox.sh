@@ -11,6 +11,7 @@ $(sed -n '/^NoNewPrivileges=/,/^\[Install\]/p' "$U" | grep '^[A-Z][A-Za-z]*=')
 X
 FAILED=0
 check() { if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "FAIL  $1: got '$3'"; FAILED=1; fi; }
+# shellcheck disable=SC2016  # expanded inside the unit
 check "/boot and modules writable, /usr and /etc read-only" "rw ro ro rw" \
     "$(systemd-run --user --quiet --pipe --wait "$@" \
         sh -c 'for p in /boot /usr /etc /usr/lib/modules; do findmnt -no VFS-OPTIONS -T $p | cut -c1-2; done' | paste -sd' ')"

@@ -9,6 +9,7 @@ if [ "${SS_INSIDE:-}" != 1 ]; then
     SS_INSIDE=1 exec unshare -rm sh "$HERE/sign-safety.sh"
 fi
 SBS="$HERE/../maze-secureboot/usr/bin/maze-sb-sign"
+# shellcheck disable=SC1091  # path depends on where the test runs
 . "$HERE/../maze-secureboot/usr/lib/maze-secureboot/sbcheck.sh"
 T="$(mktemp -d)"; FAILED=0
 trap 'umount "$T/esp" 2>/dev/null; rm -rf "$T"' EXIT
@@ -31,6 +32,7 @@ cp "$IMG" "$T/esp/a.efi"; A="$(sha256sum < "$T/esp/a.efi")"
 status_ok=1; sign_inplace "$T/esp/a.efi" > "$T/out" 2>&1
 check "full ESP: signing is reported as failed" 0 "$status_ok"
 check "full ESP: the good image is untouched" "$A" "$(sha256sum < "$T/esp/a.efi")"
+# shellcheck disable=SC2010
 check "full ESP: no stump left" "" "$(ls "$T/esp" | grep maze-signed)"
 check "full ESP: says why" 1 "$(grep -ci 'full\|space' "$T/out")"
 umount "$T/esp"
@@ -49,10 +51,18 @@ cp "$T/esp/a.efi" "$T/esp/vmlinuz-signed"
 check "kernel signed with our key" ours "$(own "$T/esp/vmlinuz-signed")"
 
 if [ -d /sys/firmware/efi/efivars ]; then
-    LOADER_GUID=x; efivar_text() { :; }; efivar_write() { return 1; }
+    # Used by the function under test, which shellcheck cannot see.
+    # shellcheck disable=SC2034
+    LOADER_GUID=x
+    # shellcheck disable=SC2329
+    efivar_text() { :; }
+    # shellcheck disable=SC2329
+    efivar_write() { return 1; }
+    # shellcheck disable=SC2329
     bootctl() { echo "$2" > "$T/pref"; }
     TARGET_KVER=7.3.1-arch1-1
     for n in "bbbb-$TARGET_KVER.efi" "bbbb-$TARGET_KVER+3.efi" "bbbb-$TARGET_KVER+2-1.efi"; do
+        # shellcheck disable=SC2034
         UKI="/boot/EFI/Linux/$n"; set_menu_default >/dev/null 2>&1
         check "menu default for $n" "bbbb-$TARGET_KVER.efi" "$(cat "$T/pref")"
     done

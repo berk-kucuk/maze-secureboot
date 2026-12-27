@@ -1,0 +1,7 @@
+# tr 'A-Z' 'a-z' is on purpose: [:upper:] depends on the locale, and in Turkish
+# it turns UUID into uuıd, which the boot checks then never find.
+disable=SC2018,SC2019
+# `a && b || continue` is used only where running `continue` is right in both cases.
+disable=SC2015
+# Names listed with ls here are device ids and kernel versions, never odd ones.
+disable=SC2012
