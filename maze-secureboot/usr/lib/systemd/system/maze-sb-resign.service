@@ -9,6 +9,27 @@ Type=oneshot
 # Never waits during boot, and in-transaction callers do not set this.
 Environment=MAZE_SB_SIGN_DEFER=1
 ExecStart=/usr/bin/maze-sb-sign
+# Waits for pacman (up to 4 h) and for the lock; never for ever.
+TimeoutStartSec=5h
+# It reads files from the ESP that anyone with the disk in hand can write, with
+# tools not made for hostile input. Only what signing needs stays writable.
+# (Not here on purpose: ProtectKernelModules hides /usr/lib/modules, and
+# PrivateNetwork can replace /sys, where the EFI variables are.)
+NoNewPrivileges=yes
+# Not ProtectSystem=: it makes /boot and /efi read-only too, and
+# ReadWritePaths= for exactly those paths does not undo that.
+ReadOnlyPaths=/usr /etc
+ReadWritePaths=-/usr/lib/modules
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target

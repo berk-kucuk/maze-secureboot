@@ -128,7 +128,8 @@ remount_released() {
 }
 
 cmd_save() {
-    # stdin: package names (NeedsTargets)
+    # stdin: kernel package names, and paths of kernels (NeedsTargets). The
+    # paths cover every kernel, whatever its package is called.
     _pkgs="$(cat)"
     [ -n "$_pkgs" ] || return 0
     release_owned_mounts
@@ -136,9 +137,9 @@ cmd_save() {
     for _p in "$MODDIR"/*/pkgbase; do
         [ -r "$_p" ] || continue
         _pb="$(cat "$_p" 2>/dev/null)"
-        printf '%s\n' "$_pkgs" | grep -Fxq -- "$_pb" || continue
         _d="${_p%/pkgbase}"
         _k="${_d##*/}"
+        printf '%s\n' "$_pkgs" | grep -Fxq -e "$_pb" -e "usr/lib/modules/$_k/vmlinuz" || continue
         if ! { [ -f "$_d/vmlinuz" ] && valid_kver "$_k"; }; then continue; fi
         # A mounted kept copy or snapshot is the running kernel's tree, and
         # already a way back of its own: never snapshot over it.
@@ -202,8 +203,13 @@ cmd_settle() {
                 continue
             fi
             _pb="$(cat "$_d/pkgbase" 2>/dev/null || true)"
-            if [ -z "$_pb" ] || [ -z "$(installed_for "$_pb")" ]; then
-                rm -rf "${_d%/}"          # the package went away: nothing to fall back to
+            if [ -z "$_pb" ]; then rm -rf "${_d%/}"; continue; fi
+            if [ -z "$(installed_for "$_pb")" ]; then
+                # No kernel of this package on disk. Either the package is gone
+                # (nothing to fall back to), or its own update was cut off and
+                # this transaction was about another kernel: then this copy is
+                # the only set of modules its boot image has.
+                pacman -Qq -- "$_pb" >/dev/null 2>&1 || rm -rf "${_d%/}"
                 continue
             fi
             mkdir -p "$KEPT" || continue
@@ -243,10 +249,15 @@ cmd_settle() {
             fi
             _pb="$(cat "$_o/pkgbase" 2>/dev/null || true)"
             [ -n "$_pb" ] && [ -n "$(installed_for "$_pb")" ] && continue
+            [ -n "$_pb" ] && pacman -Qq -- "$_pb" >/dev/null 2>&1 && continue
             rm -rf "${_o%/}"
         done
         rmdir "$KEPT" 2>/dev/null || true
     fi
+    # Empty mount points an earlier version left behind at shutdown.
+    for _o in "$MODDIR"/*/; do
+        mountpoint -q "${_o%/}" 2>/dev/null || rmdir "${_o%/}" 2>/dev/null || true
+    done
     return 0
 }
 
@@ -271,7 +282,9 @@ after_boot_mount() {
 cmd_mount() {
     _k="${1:-$(uname -r)}"
     valid_kver "$_k" || return 0
-    [ -e "$MODDIR/$_k/modules.dep" ] && return 0
+    # vmlinuz, not modules.dep: depmod writes that one, no package owns it, so
+    # it is still there after an update was cut off with every module deleted.
+    [ -f "$MODDIR/$_k/vmlinuz" ] && return 0
     _made=0
     [ -d "$MODDIR/$_k" ] || _made=1
     for _src in "$KEPT/$_k" "$SNAP/$_k"; do
@@ -293,10 +306,13 @@ cmd_umount() {
     _k="${1:-$(uname -r)}"
     valid_kver "$_k" || return 0
     # Only a mount of our own copy; after adopt_mounted the tree is real.
-    mounted_copy "$_k" >/dev/null || return 0
-    umount "$MODDIR/$_k" 2>/dev/null || umount -l "$MODDIR/$_k" 2>/dev/null || true
+    if mounted_copy "$_k" >/dev/null; then
+        umount "$MODDIR/$_k" 2>/dev/null || umount -l "$MODDIR/$_k" 2>/dev/null || true
+    fi
     # The empty mount point would make the version look installed to tools that
-    # only test for the directory.
+    # only test for the directory. Also when nothing is mounted any more: at
+    # shutdown systemd takes the mount away before this runs. (rmdir never
+    # touches a directory with files in it.)
     rmdir "$MODDIR/$_k" 2>/dev/null || true
     return 0
 }

@@ -42,10 +42,10 @@
 
 pkgname=maze-secureboot
 pkgver=3.0.0
-pkgrel=13
+pkgrel=16
 pkgdesc="Maze Linux Secure Boot chain — UKI rebuild, MOK signing, and a boot-chain check that blocks unsafe reboots"
 arch=('any')
-url="https://mazelinux.berkkucukk.com.tr"
+url="https://mazelinux.com.tr"
 license=('GPL3')
 depends=(
   'systemd'          # kernel-install, bootctl, the systemd EFI stub
@@ -119,6 +119,7 @@ package() {
             "${pkgdir}"/usr/lib/maze-secureboot/kernel-install-add \
             "${pkgdir}"/usr/lib/maze-secureboot/splash-sync \
             "${pkgdir}"/usr/lib/maze-secureboot/keep-kernel \
+            "${pkgdir}"/usr/lib/maze-secureboot/boot-good \
             "${pkgdir}"/usr/lib/kernel/install.d/85-maze-sb-trust.install \
             "${pkgdir}"/usr/lib/kernel/install.d/95-maze-sb-sign.install \
             "${pkgdir}"/usr/lib/systemd/system-generators/maze-sulogin-generator

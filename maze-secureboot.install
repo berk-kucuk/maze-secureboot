@@ -118,16 +118,22 @@ _enable_units() {
     # shim; the shipped drop-in repairs the chain instead, so unmask it or
     # systemd-boot can never be updated again.
     systemctl unmask systemd-boot-update.service >/dev/null 2>&1 || true
-    systemctl preset $_UNITS >/dev/null 2>&1 || \
-        systemctl enable $_UNITS >/dev/null 2>&1 || true
+    # Only units this version brings, or the first time: on every update it
+    # turned a unit the administrator had switched off back on.
+    if [ -n "${1:-}" ]; then
+        systemctl preset $1 >/dev/null 2>&1 || \
+            systemctl enable $1 >/dev/null 2>&1 || true
+    fi
     # `enable` only writes the symlinks — it does not START anything. On a live
     # system that leaves the watchers dormant until the next boot: nothing would
     # notice a drifting boot chain, and the shutdown guard could not arm itself
     # even with the flag raised. The whole point is protection that works NOW,
     # right after the upgrade that might have broken something.
     if [ -d /run/systemd/system ]; then
-        systemctl start maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path \
-            >/dev/null 2>&1 || true
+        for u in maze-sb-resign.path maze-boot-guard.path maze-boot-check.timer maze-splash-sync.path; do
+            systemctl is-enabled --quiet "$u" 2>/dev/null || continue
+            systemctl start "$u" >/dev/null 2>&1 || true
+        done
     fi
 }
 
@@ -139,7 +145,8 @@ _enable_units() {
 # Report it rather than silently rewriting the admin's boot configuration.
 _check_layout() {
     [ -r /var/lib/maze-secureboot/MOK.key ] || return 0
-    if ! grep -qs '^[[:space:]]*layout[[:space:]]*=[[:space:]]*uki' /etc/kernel/install.conf; then
+    . /usr/lib/maze-secureboot/esp.sh
+    if ! maze_layout_is_uki; then
         echo ">> maze-secureboot: WARNING - /etc/kernel/install.conf does not set 'layout=uki'."
         echo ">>   This machine has a Secure Boot MOK key, so it boots shim -> UKI."
         echo ">>   Without layout=uki no UKI is built and kernel updates will NOT reach the boot chain."
@@ -250,7 +257,7 @@ _reset_splash_stamp() { # old version
 post_install() {
     _init_splash_stamp
     _migrate
-    _enable_units
+    _enable_units "$_UNITS"
     _clear_nvpcr_failures
     _check_layout
     _add_preset_notice
@@ -266,7 +273,7 @@ post_install() {
         for d in /usr/lib/modules/*/; do
             [ -f "${d}vmlinuz" ] || continue
             kver="${d%/}"; kver="${kver##*/}"
-            kernel-install add "$kver" "${d}vmlinuz" >/dev/null 2>&1 \
+            /usr/lib/maze-secureboot/kernel-install-add "$kver" "${d}vmlinuz" >/dev/null 2>&1 \
                 || echo ">> maze-secureboot: WARNING - kernel-install add failed for $kver"
         done
         /usr/bin/maze-sb-sign --force-bootloader \
@@ -283,8 +290,25 @@ post_upgrade() {
     _reset_splash_stamp "${2:-}"
     # Still run the migration: it is idempotent, and it also covers a machine
     # that had this package but was later re-touched by an old installer.
+    # The units an old installer had written to /etc, before _migrate drops
+    # them: their packaged replacements have to be enabled again.
+    _new=""
+    for u in $_OLD_UNITS; do
+        [ -e "/etc/systemd/system/$u" ] && _new="$_new $u"
+    done
     _migrate
-    _enable_units
+    _old="${2:-0}"
+    if [ "$(vercmp "$_old" 3.0.0-1 2>/dev/null || echo -1)" -lt 0 ] 2>/dev/null; then
+        _new="$_UNITS"
+    fi
+    _enable_units "$_new"
+    # 3.0.0-15: boot-complete.target requires maze-boot-good.service now (it
+    # only wanted it, so a bad start was marked good anyway). Same choice as
+    # before, new link.
+    if [ "$(vercmp "$_old" 3.0.0-15 2>/dev/null || echo 0)" -lt 0 ] 2>/dev/null \
+       && systemctl is-enabled --quiet maze-boot-good.service 2>/dev/null; then
+        systemctl reenable maze-boot-good.service >/dev/null 2>&1 || true
+    fi
     _clear_nvpcr_failures
     _check_layout
     _add_preset_notice

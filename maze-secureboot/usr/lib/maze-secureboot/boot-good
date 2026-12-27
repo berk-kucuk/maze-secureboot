@@ -1,0 +1,54 @@
+#!/bin/sh
+# Managed by Maze Linux (maze-secureboot). Run by maze-boot-good.service.
+#
+# Did this start really come up? Exit 0 lets systemd-bless-boot mark the kernel
+# as good; exit 1 leaves its try counted, and after /etc/kernel/tries of them
+# the boot menu starts another kernel.
+#
+# Reaching multi-user.target is not enough on a desktop: a kernel without a
+# working graphics driver gets there too, was marked good, and then started into
+# a black screen for ever. So where a display manager is set up, a graphical
+# session (the login screen, or the user's own with automatic login) has to
+# exist and still be there ten seconds later; a login screen that crashes and
+# restarts never lasts that long.
+#
+# Any doubt counts as good. Marking a working kernel as bad would be worse.
+set -u
+
+command -v loginctl >/dev/null 2>&1 || exit 0
+systemctl is-enabled --quiet display-manager.service 2>/dev/null || exit 0
+# Started without the desktop on purpose (systemd.unit=multi-user.target).
+systemctl is-active --quiet graphical.target 2>/dev/null \
+    || systemctl list-jobs --no-legend graphical.target 2>/dev/null | grep -q . || exit 0
+
+graphical_sessions() {
+    loginctl list-sessions --no-legend 2>/dev/null | while read -r _s _; do
+        case "$(loginctl show-session "$_s" -p Type --value 2>/dev/null)" in
+            wayland|x11|mir) printf '%s\n' "$_s" ;;
+        esac
+    done
+}
+
+waited=0
+max="${MAZE_BOOT_GOOD_WAIT:-180}"
+step="${MAZE_BOOT_GOOD_STEP:-10}"
+before="$(graphical_sessions)"
+while [ "$waited" -lt "$max" ]; do
+    sleep "$step"
+    waited=$((waited + step))
+    now="$(graphical_sessions)"
+    for s in $now; do
+        printf '%s\n' "$before" | grep -Fxq -- "$s" && exit 0
+    done
+    before="$now"
+done
+
+# The display manager can be running fine with no session logind knows about
+# (another one than Maze's). Only call it a bad start when it is Maze's own.
+case "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" in
+    */sddm.service|*/plasmalogin.service) ;;
+    *) exit 0 ;;
+esac
+echo "maze-boot-good: no graphical login appeared within ${max}s; this start is not marked as good" >&2
+echo "maze-boot-good:   (after $(cat /etc/kernel/tries 2>/dev/null || echo 3) such starts the boot menu picks another kernel)" >&2
+exit 1

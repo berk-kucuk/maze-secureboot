@@ -13,6 +13,14 @@ Target = linux-hardened
 Target = linux-rt
 Target = linux-rt-lts
 
+# Every other kernel package (linux-cachyos, a self-built one).
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/modules/*/vmlinuz
+
 [Action]
 Description = Keeping the previous kernel version bootable (Maze)...
 When = PostTransaction

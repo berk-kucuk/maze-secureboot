@@ -48,6 +48,9 @@ TRUST_DB="$KEYDIR/trusted-ukis"
 # `sbverify --cert` alone is not).
 # shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
 . /usr/lib/maze-secureboot/sbcheck.sh
+# Shared rules: where the ESP is, the lock, reading PE sections (esp.sh).
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
+. /usr/lib/maze-secureboot/esp.sh
 
 # kernel-install's KERNEL_VERSION: a plain token, never a path or a field
 # separator, since it ends up in the list above and in /usr/lib/modules/<kver>.
@@ -108,9 +111,29 @@ if [ "${1:-}" = "--trust" ]; then
         echo "maze-sb-sign: --trust needs a kernel version and an existing UKI" >&2
         exit 2
     fi
-    mkdir -p /run/lock
-    exec 9>/run/lock/maze-sb-sign.lock
-    flock 9
+    maze_lock quiet || exit 1
+    # Sign the build here, in kernel-install's staging directory, before it is
+    # copied to the ESP: the image arrives there signed and is written once.
+    # Signing it on the ESP needs room for a second copy, and a nearly full ESP
+    # was left with unsigned images only. If this cannot be done (no key yet
+    # during an installation), the build is recorded unsigned and signed later.
+    if [ -r "$KEY" ] && [ -r "$CRT" ]; then
+        _t_esp="$(maze_find_esp || true)"
+        _t_pem="$(mktemp /run/maze-crt.XXXXXX 2>/dev/null || true)"
+        if [ -n "$_t_esp" ] && [ -n "$_t_pem" ] && maze_retired_key "$_t_esp" "$KEYDIR" "$_t_pem"; then
+            rm -f "$_t_pem"
+            echo "maze-sb-sign: the key in $KEYDIR is not trusted by this machine any more; the boot image of kernel $_tk is not replaced" >&2
+            exit 3
+        fi
+        [ -z "$_t_pem" ] || rm -f "$_t_pem"
+        if [ "${4:-}" = --sign ] && ! maze_signed_by "$_tf" "$CRT"; then
+            if sbsign --key "$KEY" --cert "$CRT" --output "$_tf.maze-signed" "$_tf" >/dev/null 2>&1 \
+               && maze_signed_by "$_tf.maze-signed" "$CRT"; then
+                mv -f "$_tf.maze-signed" "$_tf" || true
+            fi
+            rm -f "$_tf.maze-signed"
+        fi
+    fi
     if ! trust_record "$_tk" "$_tf"; then
         echo "maze-sb-sign: could not record $_tf in $TRUST_DB" >&2
         exit 1
@@ -207,16 +230,7 @@ fi
 # maze-sb-resign.service runs 0 seconds apart left a 63%-truncated UKI and a
 # kernel panic ("No working init found") on next boot. The lock makes every
 # invocation, regardless of trigger, run one at a time.
-LOCKFILE=/run/lock/maze-sb-sign.lock
-# /run/lock can be absent when /run is a fresh tmpfs (e.g. some chroot setups
-# mount their own /run) — without this, exec 9> fails and set -eu aborts the
-# whole signing run.
-mkdir -p /run/lock
-exec 9>"$LOCKFILE"
-if ! flock -n 9; then
-    echo "maze-sb-sign: another instance is running, waiting..." >&2
-    flock 9
-fi
+maze_lock || exit 1
 
 ESP=""
 force_bootloader=0
@@ -243,14 +257,54 @@ done
 # used to be taken as the ESP, and shim was then written onto the root disk
 # while the real ESP was never updated.
 # (The rule is shared with every other tool of this package: esp.sh.)
-# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
-. /usr/lib/maze-secureboot/esp.sh
 [ -n "$ESP" ] || ESP="$(maze_find_esp || true)"
 if [ -z "$ESP" ] || [ ! -d "$ESP" ]; then
     echo "maze-sb-sign: no EFI system partition found (tried bootctl, /efi, /boot, /boot/efi);" >&2
     echo "maze-sb-sign:   mount it, or pass its mount point: maze-sb-sign /boot" >&2
     exit 1
 fi
+
+# After a rollback to a snapshot from before a key rotation the old key is back
+# in $KEYDIR, but the firmware only trusts the new one. The images on the ESP
+# still start; signing anything now would replace them with refused ones.
+_rk_pem="$(mktemp /run/maze-crt.XXXXXX 2>/dev/null || true)"
+if [ -n "$_rk_pem" ] && maze_retired_key "$ESP" "$KEYDIR" "$_rk_pem"; then
+    rm -f "$_rk_pem"
+    echo "maze-sb-sign: ERROR - the signing key in $KEYDIR is not trusted by this machine any more" >&2
+    echo "maze-sb-sign:   (usually a rollback to before 'maze-sb-rotate-key'). Nothing was changed: the" >&2
+    echo "maze-sb-sign:   boot images in place still start, but new kernels cannot be signed until the key" >&2
+    echo "maze-sb-sign:   is trusted again:  sudo mokutil --import $KEYDIR/MOK.cer" >&2
+    echo "maze-sb-sign:   then restart and pick 'Enroll MOK' in the blue screen." >&2
+    exit 1
+fi
+[ -z "$_rk_pem" ] || rm -f "$_rk_pem"
+
+# Whatever this run writes must be on the disk when it ends, however it ends:
+# FAT has no journal, and a power cut half a minute later used to be able to
+# take every image signed here.
+trap 'sync -f "$ESP" 2>/dev/null || sync' EXIT
+# Leftovers of a run that was killed half way (each up to ~100 MB). Under the
+# lock, so nobody is writing them now.
+for _f in "$ESP"/EFI/Linux/*.maze-signed "$ESP"/EFI/Linux/*.maze-rotate "$ESP"/EFI/Linux/*.maze-rotate.signed \
+          "$ESP"/EFI/BOOT/*.maze-signed "$ESP"/EFI/BOOT/*.maze-new "$ESP"/EFI/BOOT/*.maze-rotate* \
+          "$ESP"/EFI/maze/*.maze-signed "$ESP"/EFI/maze/*.maze-new "$ESP"/EFI/maze/*.maze-rotate* \
+          "$ESP"/EFI/maze-trial/*.maze-new "$ESP"/EFI/maze-trial/*.maze-rotate* \
+          "$ESP"/EFI/maze-recovery/*.maze-new "$ESP"/EFI/maze-recovery/*.maze-rotate* \
+          "$ESP"/EFI/maze-recovery/grubx64.efi.new "$ESP"/loader/loader.conf.maze-new; do
+    [ -f "$_f" ] || continue
+    rm -f "$_f" && echo "maze-sb-sign: removed ${_f#"$ESP"/} (left by an interrupted run)"
+done
+
+# Another menu entry that starts a Maze-signed image with extra, unchecked
+# files beside it: foreign code under our signature. Taken out of the menu, not
+# deleted (see maze_risky_entries).
+maze_risky_entries "$ESP" "$CRT" | while IFS= read -r _f; do
+    if mv -f "$_f" "$_f.maze-disabled"; then
+        echo "maze-sb-sign: WARNING - took ${_f#"$ESP"/} out of the boot menu: it starts a Maze kernel with" >&2
+        echo "maze-sb-sign:   files nobody checks. Kept as ${_f##*/}.maze-disabled. If you did not write it," >&2
+        echo "maze-sb-sign:   someone with access to the disk may have." >&2
+    fi
+done
 
 status_ok=1
 
@@ -264,6 +318,26 @@ install_if_diff() {
     echo "maze-sb-sign: FAIL   could not copy ${1##*/} to $2 (ESP full or read-only?)" >&2
     status_ok=0
     return 0
+}
+
+# Sign SRC to OUT and prove that OUT is a complete, validly signed image. On a
+# full ESP sbsign writes what fits and still exits 0: the truncated file then
+# replaced the good image and was reported as SIGNED. sbverify recomputes the
+# digest over the whole file, so a stump cannot pass. Leaves the reason in
+# _sberr; the caller removes OUT on failure.
+sign_to() { # out src
+    _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$1" "$2" 2>&1 >/dev/null)" || return 1
+    # Subshell: sbverify can crash on a truncated image (see sbcheck.sh).
+    if (sbverify --cert "$CRT" "$1") >/dev/null 2>&1; then
+        return 0
+    fi
+    # sbsign ends with success even when it could not write the file.
+    if [ -w "$(dirname "$1")" ]; then
+        _sberr="the signed copy is incomplete or invalid (is the EFI partition full?)"
+    else
+        _sberr="$(dirname "$1") cannot be written to (is it mounted read-only?)"
+    fi
+    return 1
 }
 
 sign_inplace() {
@@ -286,7 +360,7 @@ sign_inplace() {
             _si_src="$_si_tmp"
         fi
     fi
-    if _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$f.maze-signed" "$_si_src" 2>&1 >/dev/null)" \
+    if sign_to "$f.maze-signed" "$_si_src" \
        && mv -f "$f.maze-signed" "$f" 2>/dev/null; then
         [ -z "$_si_tmp" ] || rm -f "$_si_tmp"
         echo "maze-sb-sign: SIGNED $f"
@@ -457,6 +531,7 @@ SDBOOT_SRC=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
 LAYOUT_FILE="$KEYDIR/layout"
 LAYOUT_PENDING="$KEYDIR/layout-pending"     # "<boot_id>" of the start that armed the trial
 LAYOUT_REJECTED="$KEYDIR/layout-rejected"
+LAYOUT_TRIED="$KEYDIR/layout-tried"         # the first try did not complete
 LAYOUT_TRIAL_LABEL="Maze Linux (boot menu trial)"
 PRIMARY_LABEL="Maze Linux"
 DEFAULT_MARK="$MAZE_DIR/default-kernel"     # the kernel the next start boots (read by maze-tools)
@@ -468,11 +543,29 @@ DEFAULT_MARK="$MAZE_DIR/default-kernel"     # the kernel the next start boots (r
 # in the firmware boot menu (F12) as a way in, instead of nothing at all.
 SDBOOT_GOOD="$KEYDIR/sdboot-good"
 SDBOOT_PENDING="$KEYDIR/sdboot-pending"
+# "<sha of the packaged file> <sha of the signed copy>" of what this script put
+# on the ESP. The copy there is only believed to be that build while its bytes
+# match: an older signed menu put back by hand verifies just as well.
+SDBOOT_ESP="$KEYDIR/sdboot-esp"
+# The packaged build the menu on the ESP was made from; empty when unknown.
+sdboot_build() {
+    [ -s "$SDBOOT" ] || return 0
+    if [ -r "$SDBOOT_ESP" ]; then
+        read -r _sb_src _sb_out _ < "$SDBOOT_ESP" || true
+        [ "${_sb_out:-}" != "$(file_sha256 "$SDBOOT")" ] || printf '%s\n' "$_sb_src"
+    else
+        maze_clean_word 2>/dev/null < "$SDBOOT.maze-src" || true      # before 3.0.0-15
+    fi
+}
 LAYOUT="$(tr -d '[:space:]' 2>/dev/null < "$LAYOUT_FILE" || true)"
 case "$LAYOUT" in
     maze|legacy) ;;
     *)
-        if [ -s "$BOOTDIR/grubx64.efi.maze-kver" ] || [ -d "$ESP/EFI/maze-recovery" ]; then
+        # The oldest installers wrote neither marker: there EFI/BOOT/grubx64.efi
+        # being a kernel image, not a boot menu, tells. Such a machine gets the
+        # same one-time trial as every other one from before 3.0.
+        if [ -s "$BOOTDIR/grubx64.efi.maze-kver" ] || [ -d "$ESP/EFI/maze-recovery" ] \
+           || [ -n "$(maze_pe_section "$BOOTDIR/grubx64.efi" .linux | head -c 2 | tr -d '\0')" ]; then
             LAYOUT=legacy
         else
             LAYOUT=maze
@@ -483,11 +576,11 @@ esac
 if [ "$switch_menu" = 1 ] && [ "$LAYOUT" = legacy ]; then
     LAYOUT=maze
     ( umask 077; printf '%s\n' "$LAYOUT" > "$LAYOUT_FILE" ) || true
-    rm -f "$LAYOUT_PENDING" "$LAYOUT_REJECTED"
+    rm -f "$LAYOUT_PENDING" "$LAYOUT_REJECTED" "$LAYOUT_TRIED"
     echo "maze-sb-sign: switching to the boot menu without a trial start (--switch-boot-menu)"
 fi
 if [ "$retry_menu" = 1 ]; then
-    rm -f "$LAYOUT_REJECTED"
+    rm -f "$LAYOUT_REJECTED" "$LAYOUT_TRIED"
     echo "maze-sb-sign: the move to the boot menu will be tried again"
 fi
 mkdir -p "$MAZE_DIR"
@@ -523,9 +616,9 @@ mkdir -p "$MAZE_DIR"
 #      EFI/maze-trial (systemd-stub's StubImageIdentifier says which image it
 #      started): the new shim becomes the last known good, goes into EFI/BOOT,
 #      and the recovery chain follows.
-#   4. Rejection: the next start came through EFI/BOOT instead, so the firmware
-#      ran the trial and it did not get as far as the kernel: the new shim is
-#      recorded as rejected. `--retry-shim` forgets that.
+#   4. Rejection: the next start came through EFI/BOOT instead, twice in a row
+#      (once can be a power cut at the disk password): the new shim is recorded
+#      as rejected. `--retry-shim` forgets that.
 #
 # Until 2.2 the trial put the candidate straight into EFI/BOOT and relied on the
 # firmware falling through to the recovery entry at the END of BootOrder. Many
@@ -542,6 +635,7 @@ SHIM_LKG="$KEYDIR/shimx64.efi"
 MM_LKG="$KEYDIR/mmx64.efi"
 SHIM_PENDING="$KEYDIR/shim-pending"     # "<sha256> <boot_id> once" of the shim on trial
 SHIM_REJECTED="$KEYDIR/shim-rejected"   # sha256 per line: shims that failed a trial
+SHIM_TRIED="$KEYDIR/shim-tried"         # sha256 of a shim whose first try did not complete
 SBAT_GUID=605dab50-e046-4300-abb6-3dd810dd8b23
 LOADER_GUID=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
 
@@ -554,7 +648,7 @@ efivar_text() {
 
 # "component,generation" lines of a PE image's .sbat section.
 sbat_lines() {
-    objcopy -O binary --only-section=.sbat "$1" /dev/stdout 2>/dev/null \
+    maze_pe_section "$1" .sbat \
         | tr -d '\0' | awk -F, 'NF >= 2 && $2 ~ /^[0-9]+$/ { print $1 "," $2 }'
 }
 sbat_gen() { sbat_lines "$1" | awk -F, -v c="$2" '$1 == c { print $2; exit }'; }
@@ -562,7 +656,7 @@ sbat_gen() { sbat_lines "$1" | awk -F, -v c="$2" '$1 == c { print $2; exit }'; }
 # Vendor version of a shim (e.g. 16.1-1): the highest version field among the
 # .sbat lines whose product is "shim".
 shim_version() {
-    objcopy -O binary --only-section=.sbat "$1" /dev/stdout 2>/dev/null \
+    maze_pe_section "$1" .sbat \
         | tr -d '\0' | awk -F, '$4 == "shim" { print $5 }' | sort -V | tail -1
 }
 
@@ -694,10 +788,10 @@ promote_shim() {
     if [ -f "$MM_PKG" ]; then
         ( umask 077; cp -f "$MM_PKG" "$MM_LKG.tmp" && mv -f "$MM_LKG.tmp" "$MM_LKG" ) || true
     fi
-    rm -f "$SHIM_PENDING"
+    rm -f "$SHIM_PENDING" "$SHIM_TRIED"
 }
 
-[ "$retry_shim" = 0 ] || { rm -f "$SHIM_REJECTED"; echo "maze-sb-sign: forgot rejected shims; the packaged shim is offered again"; }
+[ "$retry_shim" = 0 ] || { rm -f "$SHIM_REJECTED" "$SHIM_TRIED"; echo "maze-sb-sign: forgot rejected shims; the packaged shim is offered again"; }
 
 # The shim that goes into EFI/BOOT: always the last known good one, except for
 # a trial still pending from 2.2 (see below). The recovery chain uses it too.
@@ -708,9 +802,55 @@ TRIAL_DIR="$ESP/EFI/maze-trial"
 TRIAL_LABEL="Maze Linux (shim trial)"
 arm_trial=0
 
-# Boot number (4 hex digits, upper case) of the firmware entry labelled $1.
+esp_partguid() {
+    _eg_src="$(findmnt -no SOURCE --target "$ESP" 2>/dev/null || true)"
+    [ -n "$_eg_src" ] || return 0
+    lsblk -no PARTUUID "$_eg_src" 2>/dev/null | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f'
+}
+
+# Partition id in one efibootmgr line, written the way lsblk writes PARTUUID:
+# the GUID on a GPT disk, "<disk signature>-<partition, 2 hex digits>" on an MBR
+# one. Reading only GPT made every run create both entries again on MBR disks.
+entry_partid() {
+    # shellcheck disable=SC2018,SC2019
+    printf '%s' "$1" | tr 'A-Z' 'a-z' | awk '
+        match($0, /hd\([0-9]+,gpt,[0-9a-f-]+/) { s = substr($0, RSTART, RLENGTH); sub(/.*,/, "", s); print s; exit }
+        match($0, /hd\([0-9]+,mbr,0x[0-9a-f]+/) {
+            s = substr($0, RSTART + 3, RLENGTH - 3); n = s; sub(/,.*/, "", n); sub(/.*0x/, "", s)
+            while (length(s) < 8) s = "0" s
+            printf "%s-%02x\n", s, n; exit }'
+}
+
+# "<num> <loader, lower case>" for every firmware entry labelled exactly $1 on
+# THIS ESP (an entry of another Maze install on another disk is not ours).
+nvram_list() {
+    command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ] || return 0
+    _nl_guid="$(esp_partguid)"
+    [ -n "$_nl_guid" ] || return 0
+    efibootmgr -v 2>/dev/null | grep -E '^Boot[0-9A-Fa-f]{4}' | while IFS= read -r _nl_line; do
+        _nl_num="$(printf '%s' "$_nl_line" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | tr 'a-f' 'A-F')"
+        _nl_rest="$(printf '%s' "$_nl_line" | sed 's/^Boot[0-9A-Fa-f]\{4\}[* ] *//')"
+        [ "$(printf '%s' "$_nl_rest" | cut -f1)" = "$1" ] || continue
+        _nl_eg="$(entry_partid "$_nl_rest")"
+        [ "$_nl_eg" = "$_nl_guid" ] || continue
+        _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*File(\([^)]*\)).*/\1/p')"
+        [ -n "$_nl_path" ] || _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*)\/\(\\[^[:space:]]*\).*/\1/p')"
+        # Some firmware appends bytes of its own after the path; efibootmgr
+        # prints them right behind it. The path ends at .efi.
+        # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
+        printf '%s %s\n' "$_nl_num" "$(printf '%s' "$_nl_path" | tr 'A-Z' 'a-z' | sed 's/\(\.efi\).*$/\1/')"
+    done
+}
+
+# Boot number (4 hex digits, upper case) of the firmware entry labelled $1 on
+# this ESP. By label alone, whichever ESP it is on, only when this ESP's
+# partition id cannot be read: another Maze disk has entries of the same name.
 nvram_bootnum() {
     command -v efibootmgr >/dev/null 2>&1 || return 1
+    if [ -n "$(esp_partguid)" ]; then
+        nvram_list "$1" | awk 'NF { print $1; exit }'
+        return 0
+    fi
     efibootmgr 2>/dev/null | grep -F "$1" \
         | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | head -n 1 | tr 'a-f' 'A-F'
 }
@@ -722,7 +862,7 @@ bootnext() {
 
 reject_shim() { # sum, reason...
     printf '%s\n' "$1" >> "$SHIM_REJECTED"
-    rm -f "$SHIM_PENDING"
+    rm -f "$SHIM_PENDING" "$SHIM_TRIED"
     shift
     for _l in "$@"; do echo "maze-sb-sign: $_l" >&2; done
     echo "maze-sb-sign:   Keeping shim $(shim_version "$SHIM_LKG"). If the new shim was not the problem: sudo maze-sb-sign --retry-shim" >&2
@@ -780,6 +920,21 @@ shim_candidate_ok() {
     return 0
 }
 
+# Rolled back to a snapshot from before a shim update: the stored shim is the
+# old one again, and the firmware may have revoked it since. The newer one on
+# the ESP is what starts this machine; never put a revoked one over it.
+if [ -s "$SHIM_LKG" ] && [ -s "$MAZE_DIR/shimx64.efi" ] && ! cmp -s "$SHIM_LKG" "$MAZE_DIR/shimx64.efi" \
+   && [ -n "$(fw_revocations | revokes "$SHIM_LKG" || true)" ] \
+   && [ -z "$(fw_revocations | revokes "$MAZE_DIR/shimx64.efi" || true)" ] \
+   && [ -n "$(sbat_gen "$MAZE_DIR/shimx64.efi" shim)" ] && ms_signed "$MAZE_DIR/shimx64.efi"; then
+    if ( umask 077; cp -f "$MAZE_DIR/shimx64.efi" "$SHIM_LKG.tmp" && mv -f "$SHIM_LKG.tmp" "$SHIM_LKG" ); then
+        if [ -s "$MAZE_DIR/mmx64.efi" ]; then
+            ( umask 077; cp -f "$MAZE_DIR/mmx64.efi" "$MM_LKG.tmp" && mv -f "$MM_LKG.tmp" "$MM_LKG" ) || true
+        fi
+        echo "maze-sb-sign: the stored shim is revoked by this firmware; keeping shim $(shim_version "$SHIM_LKG") from the ESP"
+    fi
+fi
+
 # No stored shim at all (lost, or an install that never copied one): the
 # packaged one is all there is.
 if [ ! -s "$SHIM_LKG" ] && [ -s "$SHIM_PKG" ] && ms_signed "$SHIM_PKG"; then
@@ -796,8 +951,9 @@ if [ -s "$SHIM_PKG" ] && [ -s "$SHIM_LKG" ] && ! cmp -s "$SHIM_PKG" "$SHIM_LKG";
         if ! sb_on; then
             # Started with Secure Boot off: nothing was verified, so the trial
             # proves nothing either way. Drop it; it is armed again on a start
-            # with Secure Boot on.
-            [ "$_pend_kind" = once ] && rm -f "$SHIM_PENDING"
+            # with Secure Boot on. Whatever version wrote it: the older format
+            # (no kind) stayed here for good and held back the boot menu too.
+            rm -f "$SHIM_PENDING"
         elif [ "$_pend_kind" = once ]; then
             # shellcheck disable=SC1003  # the patterns are literal EFI paths with backslashes
             case "$(booted_image)" in
@@ -813,9 +969,17 @@ if [ -s "$SHIM_PKG" ] && [ -s "$SHIM_LKG" ] && ! cmp -s "$SHIM_PKG" "$SHIM_LKG";
                         efibootmgr --quiet --delete-bootnext >/dev/null 2>&1 || true
                         reject_shim "$_pend_sum" \
                             "NOTE - this firmware ignored the one-time start of shim $(shim_version "$SHIM_PKG"), so it could not be tried safely."
+                    elif ! grep -qx "$_pend_sum" "$SHIM_TRIED" 2>/dev/null; then
+                        # The start after the trial came the usual way. That is
+                        # also what a power cut at the disk password looks like,
+                        # or another system picked in the firmware menu, so one
+                        # more try before this shim is given up.
+                        ( umask 077; printf '%s\n' "$_pend_sum" > "$SHIM_TRIED" ) || true
+                        rm -f "$SHIM_PENDING"
+                        echo "maze-sb-sign: the first try of shim $(shim_version "$SHIM_PKG") did not complete; it gets one more"
                     else
                         reject_shim "$_pend_sum" \
-                            "WARNING - shim $(shim_version "$SHIM_PKG") was tried once and did not start this machine; the usual shim did."
+                            "WARNING - shim $(shim_version "$SHIM_PKG") was tried twice and did not start this machine; the usual shim did."
                     fi ;;
             esac
         else
@@ -927,10 +1091,7 @@ GRUB="$BOOTDIR/grubx64.efi"
 # /usr/lib/modules/.maze-kept. It is a way back, never the default. (A snapshot
 # of an upgrade that was cut off, .maze-keep, is different: there the mounted
 # kernel is the one the machine has, and it stays eligible.)
-is_kept_mount() { # /usr/lib/modules/<kver>, no trailing slash
-    mountpoint -q "$1" 2>/dev/null || return 1
-    [ "$1" -ef "/usr/lib/modules/.maze-kept/${1##*/}" ]
-}
+is_kept_mount() { maze_is_kept_mount "$1"; }
 
 # Installed kernel versions (modules and an image on disk), one per line,
 # kept previous versions left out.
@@ -958,18 +1119,7 @@ newest_kver() {
 
 # uname-style version directory for an installed pkgbase (linux, linux-lts, …):
 # the newest one, never a kept previous version (which shares the pkgbase).
-kver_for_pkgbase() {
-    _kp="$(for _p in /usr/lib/modules/*/pkgbase; do
-               [ -r "$_p" ] || continue
-               [ "$(cat "$_p")" = "$1" ] || continue
-               _d="${_p%/pkgbase}"
-               [ -f "$_d/vmlinuz" ] || continue
-               is_kept_mount "$_d" && continue
-               printf '%s\n' "${_d##*/}"
-           done | sort -V | tail -1)"
-    [ -n "$_kp" ] || return 1
-    printf '%s\n' "$_kp"
-}
+kver_for_pkgbase() { maze_kver_for_pkgbase "$1"; }
 
 # The kernel-install UKI for a version, named <entry-token>-<kver>.efi. If the
 # filename does not match (a custom entry_token, a hand-copied image) read the
@@ -981,11 +1131,16 @@ kver_for_pkgbase() {
 # real one (it used to win simply by sorting first). No acceptable image means
 # "no UKI", which every caller already handles without touching grubx64.efi.
 uki_uname() {
-    objcopy -O binary --only-section=.uname "$1" /dev/stdout 2>/dev/null \
-        | tr -d '\0' | tr -d '[:space:]'
+    maze_uki_uname "$1"
 }
 find_uki() {
     _want="$1"
+    # A build recorded here first: an older image of the same kernel, signed
+    # long ago and put back on the ESP, must not be picked over the current one.
+    for _f in "$ESP"/EFI/Linux/*"$_want".efi "$ESP"/EFI/Linux/*"$_want"+*.efi; do
+        [ -f "$_f" ] && [ "$(trusted_kver "$_f")" = "$_want" ] \
+            && uki_acceptable "$_f" "$_want" && { printf '%s\n' "$_f"; return 0; }
+    done
     for _f in "$ESP"/EFI/Linux/*"$_want".efi; do
         [ -f "$_f" ] || continue
         # A name match whose .uname says another kernel is a renamed image.
@@ -1126,12 +1281,21 @@ prune_stale_ukis() {
             [0-9]*.[0-9]*) ;;
             *) continue ;;
         esac
-        [ -d "/usr/lib/modules/$_kv" ] && continue
+        # The kernel image, not just a directory: a leftover one (DKMS modules
+        # of a removed kernel) kept a menu entry that starts without modules.
+        [ -f "/usr/lib/modules/$_kv/vmlinuz" ] && continue
         # The kept previous version (keep-kernel) and the snapshot of an
         # upgrade that never finished are ways back: keep their images.
         [ -d "/usr/lib/modules/.maze-kept/$_kv" ] && continue
         [ -d "/usr/lib/modules/.maze-keep/$_kv" ] && continue
         [ "$_kv" = "$(uname -r)" ] && continue
+        # After maze-rollback, `maze-rollback --undo` goes back to a root that
+        # has this newer kernel, and it cannot start without this image.
+        if [ -s /.snapshots/.maze-rollback-previous-default ] && [ -n "$NEWEST_KVER" ] \
+           && [ "$(printf '%s\n%s\n' "$_kv" "$NEWEST_KVER" | sort -V | tail -1)" = "$_kv" ] \
+           && [ "$(esp_kb_free)" -gt "$(( $(uki_kb_max) * 2 + 51200 ))" ]; then
+            continue
+        fi
         # EFI/Linux is shared with every other system on the ESP: only an
         # image signed or built here is Maze's to remove (sbcheck.sh).
         maze_uki_ours "$_f" "$CRT" "$TRUST_DB" || continue
@@ -1249,6 +1413,19 @@ for _f in "$ESP"/EFI/Linux/*.efi; do
     sign_uki "$_f"
 done
 
+# The menu must never start an image that could not be signed (a full ESP)
+# while another installed kernel has a good one.
+if [ "$LAYOUT" = maze ] && [ -n "$UKI" ] && ! is_signed "$UKI"; then
+    for _k in $(installed_kvers | sort -rV); do
+        [ "$_k" = "$TARGET_KVER" ] && continue
+        _alt_uki="$(find_uki "$_k" || true)"
+        [ -n "$_alt_uki" ] && is_signed "$_alt_uki" || continue
+        echo "maze-sb-sign: WARNING - the image of kernel $TARGET_KVER is not signed; the menu starts $_k until it is" >&2
+        TARGET_KVER="$_k"; UKI="$_alt_uki"
+        break
+    done
+fi
+
 # --- Is grubx64.efi already current? ---------------------------------------
 # This script runs on every boot (maze-sb-resign.service) and up to three times
 # per kernel update. It used to re-sign and rewrite the ~45 MB grubx64.efi — the
@@ -1270,8 +1447,7 @@ grub_is_current() {
     # copy (e.g. restoring grubx64.efi.maze-prev) leaves them stale. Read the
     # kernel version out of the image itself before trusting them.
     if command -v objcopy >/dev/null 2>&1; then
-        _gu="$(objcopy -O binary --only-section=.uname "$GRUB" /dev/stdout 2>/dev/null \
-                | tr -d '\0' | tr -d '[:space:]')"
+        _gu="$(maze_uki_uname "$GRUB" || true)"
         [ -z "$_gu" ] || [ "$_gu" = "$TARGET_KVER" ] || return 1
     fi
     maze_signed_by "$GRUB" "$CRT"
@@ -1284,6 +1460,7 @@ LOADER_MARK="# Maze Linux boot menu"
 # systemd-boot from the systemd package, signed with the machine key. Only the
 # packaged file is ever signed (never what is on the ESP), and only when this
 # firmware does not revoke it.
+_sd_replaced=0      # 1: this run put another file there than the one that started
 sign_sdboot() {
     if [ ! -s "$SDBOOT_SRC" ]; then
         echo "maze-sb-sign: FAIL   $SDBOOT_SRC is missing (it comes with systemd)" >&2
@@ -1297,15 +1474,27 @@ sign_sdboot() {
     fi
     _sd_sum="$(file_sha256 "$SDBOOT_SRC")"
     if [ "$force_bootloader" = 0 ] && [ -s "$SDBOOT" ] \
-       && [ "$(tr -d '[:space:]' < "$SDBOOT.maze-src" 2>/dev/null || true)" = "$_sd_sum" ] \
+       && [ -r "$SDBOOT_ESP" ] && [ "$(sdboot_build)" = "$_sd_sum" ] \
        && maze_signed_by "$SDBOOT" "$CRT"; then
         echo "maze-sb-sign: OK     $SDBOOT (systemd-boot)"
         return 0
     fi
-    if _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$SDBOOT.maze-signed" "$SDBOOT_SRC" 2>&1 >/dev/null)" \
+    # Machines from before the "good" record: this start came through the menu
+    # that is about to be replaced, so that build is the one known to work.
+    # shellcheck disable=SC1003  # the pattern is a literal EFI path with backslashes
+    if [ "$LAYOUT" = maze ] && [ ! -s "$SDBOOT_GOOD" ] && [ ! -e "$SDBOOT_PENDING" ]; then
+        _sd_was="$(sdboot_build)"
+        case "$(booted_image)" in
+            *'\efi\maze\grubx64.efi')
+                [ -z "$_sd_was" ] || ( umask 077; printf '%s\n' "$_sd_was" > "$SDBOOT_GOOD" ) || true ;;
+        esac
+    fi
+    if sign_to "$SDBOOT.maze-signed" "$SDBOOT_SRC" \
        && mv -f "$SDBOOT.maze-signed" "$SDBOOT" 2>/dev/null; then
+        ( umask 077; printf '%s %s\n' "$_sd_sum" "$(file_sha256 "$SDBOOT")" > "$SDBOOT_ESP" ) || true
         printf '%s\n' "$_sd_sum" > "$SDBOOT.maze-src" 2>/dev/null || true
         sync
+        _sd_replaced=1
         echo "maze-sb-sign: SIGNED $SDBOOT (systemd-boot)"
         # A new build (not just the same one signed again, e.g. after a key
         # rotation) has to start the machine before it replaces the fallback.
@@ -1406,7 +1595,15 @@ efivar_write() { # name-guid value
 # first good one starts. Written only when it changes (NVRAM wear).
 set_menu_default() {
     [ -n "$TARGET_KVER" ] && [ -d /sys/firmware/efi/efivars ] || return 0
+    # The exact entry of the image find_uki vouched for, never "*-<kver>.efi":
+    # an earlier Maze install on the same ESP has an image of the same kernel
+    # version, and the pattern then started whichever machine id sorts first —
+    # possibly a system whose root partition is gone. The entry id is the file
+    # name without the boot counter (+LEFT[-DONE]).
     _sp="*-$TARGET_KVER.efi"
+    if [ -n "$UKI" ]; then
+        _sp="$(printf '%s\n' "${UKI##*/}" | sed -E 's/\+[0-9]+(-[0-9]+)?\.efi$/.efi/')"
+    fi
     [ "$(efivar_text "LoaderEntryPreferred-$LOADER_GUID" || true)" = "$_sp" ] && return 0
     if bootctl set-preferred "$_sp" >/dev/null 2>&1 \
        || efivar_write "LoaderEntryPreferred-$LOADER_GUID" "$_sp"; then
@@ -1436,7 +1633,7 @@ if [ "$LAYOUT" = legacy ] && [ -r "$LAYOUT_PENDING" ]; then
             *'\efi\maze\grubx64.efi')
                 LAYOUT=maze
                 ( umask 077; printf '%s\n' "$LAYOUT" > "$LAYOUT_FILE" ) || true
-                rm -f "$LAYOUT_PENDING"
+                rm -f "$LAYOUT_PENDING" "$LAYOUT_TRIED"
                 echo "maze-sb-sign: the boot menu started this machine — it is the default from now on"
                 ;;
             *)
@@ -1447,9 +1644,14 @@ if [ "$LAYOUT" = legacy ] && [ -r "$LAYOUT_PENDING" ]; then
                     printf 'ignored\n' > "$LAYOUT_REJECTED" 2>/dev/null || true
                     echo "maze-sb-sign: NOTE - this firmware ignored the one-time start of the boot menu, so it could not be tried safely; the current boot chain stays." >&2
                     echo "maze-sb-sign:   To switch anyway (you take the risk): sudo maze-sb-sign --switch-boot-menu" >&2
+                elif [ ! -e "$LAYOUT_TRIED" ]; then
+                    # As for a shim: a power cut or another system chosen in the
+                    # firmware menu looks the same as a failure. Once more.
+                    : > "$LAYOUT_TRIED" 2>/dev/null || true
+                    echo "maze-sb-sign: the first try of the boot menu did not complete; it gets one more"
                 else
                     printf 'failed\n' > "$LAYOUT_REJECTED" 2>/dev/null || true
-                    echo "maze-sb-sign: WARNING - the boot menu was tried once and did not start this machine; the current boot chain stays." >&2
+                    echo "maze-sb-sign: WARNING - the boot menu was tried twice and did not start this machine; the current boot chain stays." >&2
                     echo "maze-sb-sign:   To try again: sudo maze-sb-sign --retry-boot-menu" >&2
                 fi
                 ;;
@@ -1476,7 +1678,7 @@ if [ "$LAYOUT" = maze ]; then
     # Has the menu in \EFI\maze started this machine? Then its build is the
     # known-good one. A start that came in through the removable path while a
     # new build waits means the new one did not get the machine up.
-    _sd_cur="$(tr -d '[:space:]' < "$SDBOOT.maze-src" 2>/dev/null || true)"
+    _sd_cur="$(sdboot_build)"
     _sd_img="$(booted_image)"
     if [ -n "$_sd_cur" ] && [ -r "$SDBOOT_PENDING" ]; then
         read -r _sp_sum _sp_boot _ 2>/dev/null < "$SDBOOT_PENDING" || true
@@ -1494,7 +1696,7 @@ if [ "$LAYOUT" = maze ]; then
                     echo "maze-sb-sign:   If \"Maze Linux\" no longer starts, keep using the disk's own entry in the firmware boot menu and report it." >&2 ;;
             esac
         fi
-    elif [ -n "$_sd_cur" ] && [ ! -s "$SDBOOT_GOOD" ]; then
+    elif [ -n "$_sd_cur" ] && [ ! -s "$SDBOOT_GOOD" ] && [ "$_sd_replaced" = 0 ]; then
         # shellcheck disable=SC1003
         case "$_sd_img" in
             *'\efi\maze\grubx64.efi') ( umask 077; printf '%s\n' "$_sd_cur" > "$SDBOOT_GOOD" ) || true ;;
@@ -1503,7 +1705,7 @@ if [ "$LAYOUT" = maze ]; then
     # The removable path gets the same chain, when it is ours — the menu
     # already known to start this machine while a new build waits for that.
     if [ "$EFIBOOT_OURS" = 1 ] && [ -s "$SDBOOT" ] && [ -s "$GRUB" ] && [ -r "$SDBOOT_PENDING" ] \
-       && maze_signed_by "$GRUB" "$CRT" && [ -z "$(objcopy -O binary --only-section=.linux "$GRUB" /dev/stdout 2>/dev/null | head -c 1)" ]; then
+       && maze_signed_by "$GRUB" "$CRT" && [ -z "$(maze_pe_section "$GRUB" .linux | head -c 2 | tr -d '\0')" ]; then
         echo "maze-sb-sign: OK     $GRUB (previous boot menu, kept until the updated one has started this machine)"
     elif [ "$EFIBOOT_OURS" = 1 ] && [ -s "$SDBOOT" ]; then
         if install_atomic "$SDBOOT" "$GRUB"; then
@@ -1547,7 +1749,7 @@ elif [ -n "$UKI" ]; then
             _grub_src="$_strip_tmp"
         fi
     fi
-    if _sberr="$(sbsign --key "$KEY" --cert "$CRT" --output "$GRUB.maze-signed" "$_grub_src" 2>&1 >/dev/null)"; then
+    if sign_to "$GRUB.maze-signed" "$_grub_src"; then
         [ -z "$_strip_tmp" ] || rm -f "$_strip_tmp"
         # Keep the OUTGOING image as grubx64.efi.maze-prev. shim chainloads
         # grubx64.efi and nothing else — there is no systemd-boot menu and the
@@ -1637,9 +1839,8 @@ if [ -e "$GRUB.maze-prev" ]; then
     fi
 fi
 
-# Also sign any loose kernels/UKIs on the ESP as a safety net (in case the
-# firmware boots via a different path). These are NOT the primary boot path —
-# the UKI as grubx64.efi is — but keeping them signed is harmless.
+# UKIs in every other boot directory as well, and loose kernels where Maze's
+# layout=uki is not in use.
 boot_path="$(bootctl --print-boot-path 2>/dev/null || true)"
 dirs="$ESP"
 for d in "$boot_path" /boot /efi; do
@@ -1667,15 +1868,48 @@ other_loader_uses_loose_kernels() { # dir
     find "$1" -maxdepth 4 -type f \( -iname '*.cfg' -o -iname '*.conf' \) -size -1024k \
             -not -path "$1/loader/*" -exec grep -lsF vmlinuz {} + 2>/dev/null | grep -q .
 }
+#
+# A system the firmware starts directly (EFISTUB), or whose loader keeps its
+# configuration on another partition, leaves no trace in the checks above. So a
+# file goes only when it is Maze's own: signed with this machine's key or
+# identical to an installed kernel, and without an initramfs for it next to it
+# (Maze never writes one there; another Arch on this ESP has the very same
+# vmlinuz-linux, byte for byte, plus its initramfs).
+loose_kernel_ours() { # file
+    _lk_d="${1%/*}"; _lk_b="${1##*/vmlinuz-}"
+    for _lk_i in "$_lk_d/initramfs-$_lk_b.img" "$_lk_d/initramfs-$_lk_b-fallback.img" "$_lk_d/booster-$_lk_b.img"; do
+        [ -e "$_lk_i" ] && return 1
+    done
+    is_signed "$1" && return 0
+    for _lk_m in /usr/lib/modules/*/vmlinuz; do
+        [ -f "$_lk_m" ] && cmp -s "$1" "$_lk_m" && return 0
+    done
+    return 1
+}
+# With layout=uki a loose kernel is never signed. Its bytes are public (they are
+# in the package), so "identical to an installed kernel" proves nothing about
+# who put it on the ESP, and a signed loose kernel starts with ANY initramfs and
+# command line under Secure Boot. The UKI carries all three under one signature.
 _uki_only=0
-grep -qE '^[[:space:]]*layout[[:space:]]*=[[:space:]]*uki' /etc/kernel/install.conf 2>/dev/null && _uki_only=1
+if maze_layout_is_uki; then _uki_only=1; fi
+drop_signed_loose() { # file
+    [ -f "$1" ] && is_signed "$1" || return 0
+    rm -f "$1" && echo "maze-sb-sign: removed $1 (a signed kernel without its initramfs would start with any)"
+    return 0
+}
 for d in $dirs; do
     if [ "$_uki_only" = 1 ] && ! ls "$d"/loader/entries/*.conf >/dev/null 2>&1 \
        && ! other_loader_uses_loose_kernels "$d"; then
         for f in "$d"/vmlinuz-*; do
             [ -f "$f" ] || continue
+            if ! loose_kernel_ours "$f"; then
+                echo "maze-sb-sign: NOTE - $f is not Maze's (another system may start it); left alone"
+                continue
+            fi
             rm -f "$f" && echo "maze-sb-sign: removed loose ${f##*/} (unused with layout=uki; the UKI carries the kernel)"
         done
+    elif [ "$_uki_only" = 1 ]; then
+        :   # another loader uses them: its files, not signed with the machine key
     else
         for f in "$d"/vmlinuz-*; do sign_loose_kernel "$f"; done
     fi
@@ -1685,7 +1919,7 @@ for d in $dirs; do
         sign_uki "$f"
     done
     for f in "$d"/*/*/linux; do
-        sign_loose_kernel "$f"
+        if [ "$_uki_only" = 1 ]; then drop_signed_loose "$f"; else sign_loose_kernel "$f"; fi
     done
 done
 
@@ -1833,9 +2067,7 @@ ensure_nvram_entry() {
     command -v efibootmgr >/dev/null 2>&1 || return 0
     [ -d /sys/firmware/efi/efivars ] || return 0
 
-    if efibootmgr 2>/dev/null | grep -Fq "$_ne_label"; then
-        return 0
-    fi
+    [ -z "$(nvram_bootnum "$_ne_label" || true)" ] || return 0
 
     # Which disk and partition the ESP lives on.
     _src="$(findmnt -no SOURCE --target "$ESP" 2>/dev/null || true)"
@@ -1923,7 +2155,7 @@ remove_dead_nvram_entry() { # LABEL FILE
         _rd_rest="$(printf '%s' "$_rd_line" | sed 's/^Boot[0-9A-Fa-f]\{4\}[* ] *//')"
         _rd_label="$(printf '%s' "$_rd_rest" | cut -f1)"
         [ "$_rd_label" = "$1" ] || continue
-        _rd_eg="$(printf '%s' "$_rd_rest" | sed -n 's/.*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p' | tr 'A-F' 'a-f')"
+        _rd_eg="$(entry_partid "$_rd_rest")"
         [ "$_rd_eg" = "$_rd_guid" ] || continue
         [ -n "$_rd_num" ] || continue
         if efibootmgr --quiet --bootnum "$_rd_num" --delete-bootnum >/dev/null 2>&1; then
@@ -1934,36 +2166,14 @@ remove_dead_nvram_entry() { # LABEL FILE
 }
 
 # --- Firmware entries of the boot menu layout ----------------------------------
-esp_partguid() {
-    _eg_src="$(findmnt -no SOURCE --target "$ESP" 2>/dev/null || true)"
-    [ -n "$_eg_src" ] || return 0
-    lsblk -no PARTUUID "$_eg_src" 2>/dev/null | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f'
-}
-
-# "<num> <loader, lower case>" for every firmware entry labelled exactly $1 on
-# THIS ESP (an entry of another Maze install on another disk is not ours).
-nvram_list() {
-    command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ] || return 0
-    _nl_guid="$(esp_partguid)"
-    [ -n "$_nl_guid" ] || return 0
-    efibootmgr -v 2>/dev/null | grep -E '^Boot[0-9A-Fa-f]{4}' | while IFS= read -r _nl_line; do
-        _nl_num="$(printf '%s' "$_nl_line" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p' | tr 'a-f' 'A-F')"
-        _nl_rest="$(printf '%s' "$_nl_line" | sed 's/^Boot[0-9A-Fa-f]\{4\}[* ] *//')"
-        [ "$(printf '%s' "$_nl_rest" | cut -f1)" = "$1" ] || continue
-        _nl_eg="$(printf '%s' "$_nl_rest" | sed -n 's/.*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p' | tr 'A-F' 'a-f')"
-        [ "$_nl_eg" = "$_nl_guid" ] || continue
-        _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*File(\([^)]*\)).*/\1/p')"
-        [ -n "$_nl_path" ] || _nl_path="$(printf '%s' "$_nl_rest" | sed -n 's/.*)\/\(\\[^[:space:]]*\).*/\1/p')"
-        # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
-        printf '%s %s\n' "$_nl_num" "$(printf '%s' "$_nl_path" | tr 'A-Z' 'a-z')"
-    done
-}
-
 nvram_drop_label() { # label
     nvram_list "$1" | while read -r _nd_num _nd_rest; do
         [ -n "$_nd_num" ] || continue
-        efibootmgr --quiet --bootnum "$_nd_num" --delete-bootnum >/dev/null 2>&1 \
-            && echo "maze-sb-sign: removed firmware boot entry \"$1\" (Boot$_nd_num)"
+        # `if`, not `&&`: a firmware that refuses the deletion must not end the
+        # whole run (set -e, and this is the last command of the loop).
+        if efibootmgr --quiet --bootnum "$_nd_num" --delete-bootnum >/dev/null 2>&1; then
+            echo "maze-sb-sign: removed firmware boot entry \"$1\" (Boot$_nd_num)"
+        fi
     done
     return 0
 }
@@ -1981,7 +2191,24 @@ nvram_point() { # label loader first|last
     _np_list="$(nvram_list "$1")"
     # ENVIRON, not -v: awk -v turns the \ of \EFI\maze\... into escapes, so the
     # entry never matched and was deleted and created again on every run.
-    printf '%s\n' "$_np_list" | MAZE_WANT="$_np_want" awk '$2 == ENVIRON["MAZE_WANT"] { f = 1 } END { exit !f }' && return 0
+    _np_good="$(printf '%s\n' "$_np_list" | MAZE_WANT="$_np_want" awk '$2 == ENVIRON["MAZE_WANT"] { print $1; exit }')"
+    if [ -n "$_np_good" ]; then
+        # The right entry is there. A second one with the same name that starts
+        # something else (an installer's, an old chain's) must not stay in
+        # front of it: the firmware would try that one first on every start.
+        for _np_bad in $(printf '%s\n' "$_np_list" | MAZE_WANT="$_np_want" awk 'NF && $2 != ENVIRON["MAZE_WANT"] { print $1 }'); do
+            _np_ord="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p' | tr -d '[:space:]' | tr 'a-f' 'A-F')"
+            _np_fix="$(printf '%s' "$_np_ord" | tr ',' '\n' | awk -v b="$_np_bad" -v g="$_np_good" \
+                '$1 == b || $1 == g { if (!d) print g; d = 1; next } { print }' | paste -sd, -)"
+            if [ -n "$_np_fix" ] && [ "$_np_fix" != "$_np_ord" ]; then
+                efibootmgr --quiet --bootorder "$_np_fix" >/dev/null 2>&1 || continue
+            fi
+            if efibootmgr --quiet --bootnum "$_np_bad" --delete-bootnum >/dev/null 2>&1; then
+                echo "maze-sb-sign: removed a second firmware entry \"$1\" (Boot$_np_bad) that started something else"
+            fi
+        done
+        return 0
+    fi
     _np_src="$(findmnt -no SOURCE --target "$ESP" 2>/dev/null || true)"
     _np_part="$(lsblk -no PARTN "$_np_src" 2>/dev/null | tr -d '[:space:]' || true)"
     _np_disk="$(lsblk -no PKNAME "$_np_src" 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)"
@@ -2095,6 +2322,26 @@ arm_shim_trial() {
     echo "maze-sb-sign:   If it does not start, the start after that uses shim $_at_lv as before."
 }
 
+# May a one-time start be scheduled now? Not from a chroot (the start would go
+# to the computer the installation runs on), not while another tool waits for
+# its own (fwupd starts firmware updates this way), and not with a key shim
+# would only answer with the MokManager screen, which uses the one start up.
+trial_possible() { # label
+    [ -d /run/systemd/system ] || return 1
+    systemd-detect-virt --quiet --chroot 2>/dev/null && return 1
+    _tr_bn="$(bootnext)"
+    if [ -n "$_tr_bn" ] && [ "$_tr_bn" != "$(nvram_bootnum "$1" || true)" ]; then
+        echo "maze-sb-sign: another program has scheduled the next start (Boot$_tr_bn); \"$1\" waits"
+        return 1
+    fi
+    if sb_on && command -v mokutil >/dev/null 2>&1 \
+       && mokutil --test-key "$CER" 2>/dev/null | grep -qi 'is not enrolled'; then
+        echo "maze-sb-sign: the machine key is not enrolled yet; \"$1\" waits for that"
+        return 1
+    fi
+    return 0
+}
+
 _tp_kind=""
 [ -r "$SHIM_PENDING" ] && read -r _ _ _tp_kind _ 2>/dev/null < "$SHIM_PENDING" || true
 # Arm the move of a legacy machine to the boot menu: once, never while a shim
@@ -2108,6 +2355,7 @@ arm_layout_trial() {
         echo "maze-sb-sign: NOTE - the boot menu is not ready in $MAZE_DIR; staying on the current boot chain for now" >&2
         return 0
     fi
+    trial_possible "$LAYOUT_TRIAL_LABEL" || return 0
     ensure_nvram_entry "$LAYOUT_TRIAL_LABEL" '\EFI\maze\shimx64.efi' "$MAZE_DIR/shimx64.efi"
     _al_n="$(nvram_bootnum "$LAYOUT_TRIAL_LABEL" || true)"
     if [ -z "$_al_n" ] || ! efibootmgr --quiet --bootnext "$_al_n" >/dev/null 2>&1; then
@@ -2123,7 +2371,7 @@ arm_layout_trial() {
 if [ "$arm_trial" = 1 ] && [ -e "$LAYOUT_PENDING" ]; then
     echo "maze-sb-sign: shim $(shim_version "$SHIM_PKG") is tried after the boot menu trial"
 elif [ "$arm_trial" = 1 ]; then
-    arm_shim_trial
+    if trial_possible "$TRIAL_LABEL"; then arm_shim_trial; else trial_cleanup; fi
 elif [ "$_tp_kind" = once ] && [ -d "$TRIAL_DIR" ]; then
     # Not started yet: keep its boot image in step with any kernel update.
     install_atomic "$BOOT2" "$TRIAL_DIR/grubx64.efi" \
@@ -2134,6 +2382,11 @@ fi
 arm_layout_trial
 
 if [ "$status_ok" = 1 ]; then
+    # The installer's notes about a chain that failed at install time. They are
+    # about the image of the default kernel, which is signed and in place now.
+    if [ -n "$UKI" ] && is_signed "$UKI"; then
+        rm -f /var/lib/maze-secureboot/SIGNING-STATUS.txt /var/lib/maze-secureboot/BOOT-STATUS.txt 2>/dev/null || true
+    fi
     # Point at the rollback copy while the user can still read it. It is the only
     # way back to the previous kernel on a shim -> grubx64.efi chain with no boot
     # menu, and it is useless if nobody knows it is there.

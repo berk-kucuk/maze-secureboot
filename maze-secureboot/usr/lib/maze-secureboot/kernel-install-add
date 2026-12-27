@@ -37,6 +37,8 @@ KVER="${1:-}"
 VMLINUZ="${2:-}"
 SELF="${MAZE_KI_SELF:-maze-kernel-install}"
 TRUST_DB=/var/lib/maze-secureboot/trusted-ukis
+# shellcheck source=/dev/null  # shipped by this package; CI lints files one by one
+. /usr/lib/maze-secureboot/esp.sh
 
 if [ -z "$KVER" ] || [ -z "$VMLINUZ" ]; then
     echo "usage: ${0##*/} KVER VMLINUZ" >&2
@@ -58,8 +60,9 @@ uki_landed() {
     # the signed bytes as the newest entry; otherwise it is ukify's build.
     want="$(awk -v k="$KVER" '$2 == k { s = $1 } END { print s }' "$TRUST_DB" 2>/dev/null)"
     [ -n "$want" ] || return 1
-    for esp in "$(bootctl --print-esp-path 2>/dev/null || true)" \
-               "$(bootctl --print-boot-path 2>/dev/null || true)" /efi /boot /boot/efi; do
+    # Mounted boot partitions only: with /boot not mounted the image lands in a
+    # plain directory on the root disk, where nothing will ever start it.
+    for esp in "$(maze_find_esp || true)" "$(bootctl --print-boot-path 2>/dev/null || true)"; do
         [ -n "$esp" ] && [ -d "$esp/EFI/Linux" ] || continue
         # Plain name, and the boot-counting form <token>-KVER+LEFT[-DONE].efi.
         for f in "$esp/EFI/Linux/"*"-$KVER.efi" "$esp/EFI/Linux/"*"-$KVER+"*".efi"; do
@@ -70,7 +73,13 @@ uki_landed() {
     return 1
 }
 
-if [ "$rc" -ne 0 ] && uki_landed; then
+# "Success" is checked as well: a plugin can end the run early without an error
+# (exit 77), or no UKI is built at all, and the ESP then still has the old one.
+# Only on a machine whose chain is Maze's, and only when it can be told.
+if [ "$rc" -eq 0 ] && [ -n "$stamp" ] && [ -r /var/lib/maze-secureboot/MOK.key ] && ! uki_landed; then
+    echo "$SELF: ERROR - kernel-install reported success for $KVER, but no new UKI reached the ESP" >&2
+    rc=1
+elif [ "$rc" -ne 0 ] && uki_landed; then
     echo "$SELF: WARNING - kernel-install reported a failure for $KVER, but the new UKI" >&2
     echo "$SELF:   WAS built and installed on the ESP (verified against the build record)." >&2
     echo "$SELF:   The failing step is a kernel-install plugin that runs after the boot" >&2

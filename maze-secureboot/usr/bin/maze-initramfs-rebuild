@@ -99,7 +99,7 @@ if [ "$(maze_boot_layout)" = maze ]; then
 fi
 if [ -f "$BOOTX" ] && command -v objcopy >/dev/null 2>&1; then
     # .cmdline is stored NUL-padded; strip the padding so it prints as one line.
-    cmdline="$(objcopy -O binary --only-section=.cmdline "$BOOTX" /dev/stdout 2>/dev/null | tr -d '\000' || true)"
+    cmdline="$(maze_pe_section "$BOOTX" .cmdline | LC_ALL=C tr -d '\000-\010\013-\037\177' || true)"
     if [ -n "$cmdline" ]; then
         echo "$SELF: cmdline now baked into ${BOOTX}:"
         echo "    ${cmdline}"
@@ -109,8 +109,8 @@ if [ -f "$BOOTX" ] && command -v objcopy >/dev/null 2>&1; then
 fi
 
 if [ "$rc" -ne 0 ]; then
-    echo "$SELF: FINISHED WITH ERRORS — do NOT reboot until the errors above are resolved." >&2
-    echo "$SELF:   Check with: sudo maze-boot-check" >&2
+    echo "$SELF: FINISHED WITH ERRORS — see the errors above." >&2
+    echo "$SELF:   Before you reboot, check with: sudo maze-boot-check" >&2
     exit "$rc"
 fi
 

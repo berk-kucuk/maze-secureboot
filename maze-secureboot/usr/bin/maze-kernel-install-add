@@ -46,11 +46,9 @@ for kver in $kvers; do
             "$kver" "/usr/lib/modules/$kver/vmlinuz"; then
         rc=1
         echo "maze-kernel-install-add: ERROR - kernel-install add FAILED for $kver" >&2
-        echo "maze-kernel-install-add:   The UKI on the ESP was NOT rebuilt. If this was a kernel" >&2
-        echo "maze-kernel-install-add:   upgrade, the machine still boots the PREVIOUS kernel — whose" >&2
-        echo "maze-kernel-install-add:   modules this upgrade just deleted. DO NOT REBOOT until fixed:" >&2
-        echo "maze-kernel-install-add:     sudo kernel-install add $kver /usr/lib/modules/$kver/vmlinuz" >&2
-        echo "maze-kernel-install-add:     sudo maze-sb-sign --force-bootloader" >&2
+        echo "maze-kernel-install-add:   Its boot image was NOT rebuilt (the reason is above). Before you" >&2
+        echo "maze-kernel-install-add:   restart, fix that, then run:  sudo maze-initramfs-rebuild" >&2
+        echo "maze-kernel-install-add:   To see whether this machine still starts:  sudo maze-boot-check" >&2
     fi
 done
 # Exit non-zero so pacman reports the hook as failed. This used to swallow the

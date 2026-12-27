@@ -48,6 +48,7 @@
 # Usage:
 #   maze-boot-entries           show what is there and what would go
 #   maze-boot-entries --clean   remove them (asks first)
+#   maze-boot-entries --clean --absent-disks   also those on disks not connected now
 #   maze-boot-entries --clean --yes
 set -u
 
@@ -59,10 +60,12 @@ Maze Linux (shim trial)
 Maze Linux (boot menu trial)"
 
 CLEAN=0
+ABSENT=0
 YES=0
 for a in "$@"; do
     case "$a" in
         --clean) CLEAN=1 ;;
+        --absent-disks) ABSENT=1 ;;
         -y|--yes) YES=1 ;;
         -h|--help) sed -n '4,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "maze-boot-entries: unknown option '$a'" >&2; exit 2 ;;
@@ -85,7 +88,7 @@ CURRENT="$(printf '%s\n' "$RAW" | sed -n 's/^BootCurrent: *//p' | tr -d '[:space
 OUR_ESP="$(bootctl --print-esp-path 2>/dev/null || true)"
 [ -n "$OUR_ESP" ] || OUR_ESP=/boot
 OUR_GUID="$(lsblk -rno PARTUUID "$(findmnt -no SOURCE "$OUR_ESP" 2>/dev/null)" 2>/dev/null \
-            | head -n 1 | tr '[:upper:]' '[:lower:]' || true)"
+            | head -n 1 | tr 'A-Z' 'a-z' || true)"
 
 is_maze_label() {
     printf '%s\n' "$LABELS" | grep -Fxq "$1"
@@ -93,8 +96,13 @@ is_maze_label() {
 
 # The HD(...) partition GUID of one entry's device path, lowercased.
 path_guid() {
-    printf '%s\n' "$1" | sed -n 's/.*HD([0-9]*,GPT,\([0-9a-fA-F-]*\),.*/\1/p' \
-        | tr '[:upper:]' '[:lower:]' | head -n 1
+    # GPT: the partition GUID. MBR: "<disk signature>-<partition number>".
+    printf '%s\n' "$1" | tr 'A-Z' 'a-z' | awk '
+        match($0, /hd\([0-9]+,gpt,[0-9a-f-]+/) { s = substr($0, RSTART, RLENGTH); sub(/.*,/, "", s); print s; exit }
+        match($0, /hd\([0-9]+,mbr,0x[0-9a-f]+/) {
+            s = substr($0, RSTART + 3, RLENGTH - 3); n = s; sub(/,.*/, "", n); sub(/.*0x/, "", s)
+            while (length(s) < 8) s = "0" s
+            printf "%s-%02x\n", s, n; exit }'
 }
 
 # The loader path, as a path relative to the partition root. Older efibootmgr
@@ -108,7 +116,7 @@ path_file() {
     printf '%s\n' "$1" | sed -n \
         -e 's/.*[)/]File(\([^)]*\)).*/\1/p' \
         -e 's/.*)\/\(\\[^[:space:]]*\).*/\1/p' \
-        | head -n 1 | tr '\\' '/' | sed 's#^/*##'
+        | head -n 1 | tr '\\' '/' | sed -e 's#^/*##' -e 's/\(\.[eE][fF][iI]\).*$/\1/'
 }
 
 # Does the entry actually lead to a file that exists?
@@ -174,6 +182,7 @@ n_maze=0
 n_shim=0          # Maze entries that start shim — the only ones that boot with Secure Boot on
 n_shim_doomed=0
 n_unsigned_sdboot=0
+n_absent=0        # Maze entries on a partition that is not there right now
 
 # Walked from a here-doc rather than a pipe on purpose: a piped `while` runs in
 # a subshell, and SEEN/DOOMED would be discarded the moment the loop ended.
@@ -235,11 +244,18 @@ while IFS= read -r line; do
         elif [ "$_te" -eq 1 ]; then
             if [ -b "/dev/disk/by-partuuid/$guid" ]; then
                 status="DEAD - nothing at that path any more"
+            elif [ "$ABSENT" = 1 ]; then
+                status="DEAD - its partition does not exist"
             else
-                status="DEAD - its partition no longer exists"
+                # Gone for good and "that disk is not plugged in" look the
+                # same from here: a second Maze on an external disk is one.
+                status="its disk is not connected - kept"
+                n_absent=$((n_absent + 1))
             fi
-            DOOMED="$DOOMED $num"
-            [ "$_via_shim" = 0 ] || n_shim_doomed=$((n_shim_doomed + 1))
+            case "$status" in DEAD*)
+                DOOMED="$DOOMED $num"
+                [ "$_via_shim" = 0 ] || n_shim_doomed=$((n_shim_doomed + 1)) ;;
+            esac
         elif [ "$_te" -eq 2 ]; then
             # Could not verify. Kept on purpose, and said out loud so nobody
             # assumes silence meant it was checked.
@@ -276,8 +292,14 @@ if [ "$n_unsigned_sdboot" -gt 0 ]; then
     echo "  To drop one by hand: sudo efibootmgr --bootnum XXXX --delete-bootnum"
 fi
 
+if [ "$n_absent" -gt 0 ]; then
+    echo "  $n_absent Maze entr$( [ "$n_absent" -eq 1 ] && echo y || echo ies ) on a disk that is not connected, or was reformatted."
+    echo "  If no such disk exists any more: sudo maze-boot-entries --absent-disks --clean"
+    echo
+fi
+
 if [ "$n_doomed" -eq 0 ]; then
-    echo "  Nothing to clean up - every Maze entry points somewhere real."
+    echo "  Nothing to clean up."
     echo
     exit 0
 fi

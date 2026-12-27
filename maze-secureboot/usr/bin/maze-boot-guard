@@ -26,12 +26,30 @@ FLAG=/var/lib/maze/boot-unsafe
 [ -e "$FLAG" ] || exit 0
 
 # Up to three failure lines, joined as "A; B; C".
-reason="$(head -n 3 "$FLAG" 2>/dev/null | sed '/^[[:space:]]*$/d' | paste -sd ';' - | sed 's/;/; /g')"
+# Tell whoever is logged in now. Plasma closes the session first and only then
+# asks for the shutdown, so the refusal below can come when nothing is left on
+# the screen to show it.
+loginctl list-sessions --no-legend 2>/dev/null | while read -r _s _; do
+    case "$(loginctl show-session "$_s" -p Type --value 2>/dev/null)" in wayland|x11) ;; *) continue ;; esac
+    [ "$(loginctl show-session "$_s" -p Class --value 2>/dev/null)" = user ] || continue
+    _u="$(loginctl show-session "$_s" -p User --value 2>/dev/null)"
+    _n="$(loginctl show-session "$_s" -p Name --value 2>/dev/null)"
+    [ -n "$_n" ] && [ -S "/run/user/$_u/bus" ] || continue
+    timeout 10 runuser -u "$_n" -- env "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_u/bus" \
+        /usr/bin/maze-boot-notify >/dev/null 2>&1 </dev/null || true
+done
+
+# "block-weak" is what "block" meant before systemd 257: an administrator can
+# still shut down. A plain "block" refuses even that.
+mode=block
+systemd-inhibit --help 2>/dev/null | grep -q block-weak && mode=block-weak
+
+reason="$(head -n 3 "$FLAG" 2>/dev/null | LC_ALL=C tr -cd '\n -~' | sed '/^[[:space:]]*$/d' | paste -sd ';' - | sed 's/;/; /g')"
 [ -n "$reason" ] || reason="the boot chain could not be verified"
 
 exec systemd-inhibit \
     --what=shutdown \
-    --mode=block \
+    --mode="$mode" \
     --who="Maze boot guard" \
-    --why="This machine may not start up again: ${reason}. To repair it, run 'sudo maze-boot-check --repair' in a terminal. You can still shut down anyway if you need to." \
+    --why="This machine may not start up again: ${reason}. To repair it, run 'sudo maze-boot-check --repair' in a terminal. To shut down anyway: sudo systemctl poweroff -i" \
     sh -c 'while [ -e '"$FLAG"' ]; do sleep 5; done'

@@ -59,6 +59,10 @@ if [ "$USE_FLAG" = 1 ] && command -v systemd-detect-virt >/dev/null 2>&1 \
     USE_FLAG=0
 fi
 
+# Case conversion and [:upper:] follow the user's language otherwise: in Turkish
+# "UUID" became "uuıd", nothing matched, and the check passed without looking.
+LC_ALL=C; export LC_ALL
+
 FAILURES=""
 FIXES=""
 report=""
@@ -87,8 +91,11 @@ bad() {
 
 flush() {
     if [ "$QUIET" = 1 ] && [ -z "$FAILURES" ]; then return 0; fi
-    printf '%s' "$report"
+    printf '%s' "$report" | plain
 }
+# No control characters: parts of this text come from the ESP, which anyone
+# with the disk in hand can write, and go to root's terminal and the desktop.
+plain() { tr -d '\000-\010\013-\037\177'; }
 
 # --- environment ------------------------------------------------------------
 
@@ -108,7 +115,7 @@ if [ "$REPAIR" = 1 ]; then
     for _d in /usr/lib/modules/*/; do
         [ -f "${_d}vmlinuz" ] || continue
         _k="${_d%/}"; _k="${_k##*/}"
-        kernel-install add "$_k" "${_d}vmlinuz" \
+        MAZE_KI_SELF=maze-boot-check /usr/lib/maze-secureboot/kernel-install-add "$_k" "${_d}vmlinuz" \
             || echo ">> WARNING: kernel-install add failed for $_k" >&2
     done
     maze-sb-sign --force-bootloader || echo ">> WARNING: signing reported problems" >&2
@@ -175,18 +182,51 @@ else
     fi
 fi
 
+# Can signatures be checked at all right now? "Could not check" is not "not
+# signed": a full disk or a missing tool must not hold off a shutdown.
+SIGCHECK=1
+if [ -r "$CRT" ]; then
+    maze_signed_by "$0" "$CRT"
+    if [ "$?" = 2 ]; then
+        SIGCHECK=0
+        note "Signatures could not be checked (no room for a temporary file, or sbsigntools/openssl missing)" \
+             "Everything else below was checked. Free some space and run this again."
+    fi
+fi
+
+# Rolled back to a snapshot from before a key rotation: the stored key is the
+# old one, the ESP carries images signed with the one this machine trusts. They
+# start, so they are checked against that key.
+RETIRED=0
+_rpem="$(mktemp /run/maze-crt.XXXXXX 2>/dev/null || mktemp 2>/dev/null || true)"
+[ -z "$_rpem" ] || trap 'rm -f "$_rpem"' EXIT
+if [ -n "$_rpem" ] && [ "$SIGCHECK" = 1 ] && maze_retired_key "$ESP" "$KEYDIR" "$_rpem"; then
+    RETIRED=1
+    CRT="$_rpem"
+    note "The signing key in $KEYDIR is not trusted by this machine any more" \
+         "Usually a rollback to before 'maze-sb-rotate-key'. The machine still starts, but new" \
+         "kernels cannot be signed. Trust the key again, then restart and pick 'Enroll MOK':" \
+         "sudo mokutil --import $KEYDIR/MOK.cer"
+fi
+
 # --- 2) a UKI for every installed kernel ------------------------------------
 
 # The UKI of kernel $1. The name only finds candidates: "*7.0.1-arch1-1.efi"
 # also matches a 17.0.1-arch1-1 image, so the version inside the image (.uname)
 # has the last word whenever it can be read.
 uki_for() {
+    # Ours first: another system on this ESP can have the same kernel version.
+    for _f in "$ESP"/EFI/Linux/*"$1".efi "$ESP"/EFI/Linux/*"$1"+*.efi; do
+        [ -f "$_f" ] && [ "$(maze_uki_uname "$_f" || true)" = "$1" ] \
+            && maze_uki_ours "$_f" "$CRT" "$KEYDIR/trusted-ukis" || continue
+        printf '%s\n' "$_f"
+        return 0
+    done
     # <token>-<kver>.efi, or with the boot-counting suffix: <token>-<kver>+2-1.efi
     for _f in "$ESP"/EFI/Linux/*"$1".efi "$ESP"/EFI/Linux/*"$1"+*.efi; do
         [ -f "$_f" ] || continue
         if command -v objcopy >/dev/null 2>&1; then
-            _uu="$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null \
-                    | tr -d '\0' | tr -d '[:space:]')"
+            _uu="$(maze_uki_uname "$_f" || true)"
             [ -z "$_uu" ] || [ "$_uu" = "$1" ] || continue
         fi
         printf '%s\n' "$_f"
@@ -213,8 +253,8 @@ if [ ! -s "$SDBOOT" ]; then
         "sudo maze-sb-sign --force-bootloader"
 elif [ ! -r "$CRT" ]; then
     ok "Boot menu present (systemd-boot)"
-elif ! command -v sbverify >/dev/null 2>&1; then
-    skip "sbverify missing - boot menu signature not checked (pacman -S sbsigntools)"
+elif [ "$SIGCHECK" = 0 ]; then
+    skip "Boot menu signature not checked"
 elif maze_signed_by "$SDBOOT" "$CRT"; then
     ok "Boot menu (systemd-boot) is signed with the machine MOK key"
 else
@@ -234,13 +274,12 @@ else
     ok "Default kernel in the boot menu: $TARGET"
 fi
 
-if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
+if [ -r "$CRT" ] && [ "$SIGCHECK" = 1 ]; then
     _unsigned=""; _foreign=""; _signed_k=" "
     for _f in "$ESP"/EFI/Linux/*.efi; do
         [ -f "$_f" ] || continue
         if maze_signed_by "$_f" "$CRT"; then
-            _signed_k="$_signed_k$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null \
-                                   | tr -d '\0' | tr -d '[:space:]') "
+            _signed_k="$_signed_k$(maze_uki_uname "$_f" || true) "
             continue
         fi
         # EFI/Linux is shared with other systems on this ESP (another Linux, a
@@ -249,9 +288,9 @@ if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
         # that is not signed is. (An installed kernel whose image is damaged,
         # or still signed with another key only, is caught just below.)
         if maze_uki_ours "$_f" "$CRT" "$KEYDIR/trusted-ukis"; then
-            _unsigned="$_unsigned ${_f##*/}"
+            _unsigned="$_unsigned $(printf '%s' "${_f##*/}" | maze_clean_word)"
         else
-            _foreign="$_foreign ${_f##*/}"
+            _foreign="$_foreign $(printf '%s' "${_f##*/}" | maze_clean_word)"
         fi
     done
     # Every installed kernel needs an image signed with this machine's key; a
@@ -271,7 +310,7 @@ if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
             "shim refuses them: choosing them in the boot menu fails with Secure Boot on." \
             "sudo maze-sb-sign"
     else
-        ok "Every kernel in the boot menu is signed with the machine key"
+        ok "Every Maze kernel image in EFI/Linux is signed with the machine key"
     fi
     if [ -n "$_foreign" ]; then
         note "Boot images in EFI/Linux that this Maze install did not build or sign:$_foreign" \
@@ -279,6 +318,28 @@ if [ -r "$CRT" ] && command -v sbverify >/dev/null 2>&1; then
              "With Secure Boot on, the boot menu cannot start them. If you did not put them there, look into it."
     fi
 fi
+
+# Entry files (loader/entries). Maze writes none, but the menu lists whatever
+# is there. One that starts a Maze-signed image with files of its own beside it
+# runs those files unchecked.
+if [ "$SIGCHECK" = 1 ] && [ -r "$CRT" ]; then
+    _risky="$(maze_risky_entries "$ESP" "$CRT" | sed 's|.*/||' | tr '\n' ' ')"
+    if [ -n "$_risky" ]; then
+        bad "Boot menu entries that add unchecked files to a Maze kernel: $_risky" \
+            "Secure Boot does not see those files. If you did not write these entries, someone with access to the disk may have." \
+            "sudo maze-sb-sign   (takes them out of the menu)"
+    fi
+fi
+_ent=0
+for _f in "$ESP"/loader/entries/*.conf; do [ -f "$_f" ] && _ent=$((_ent + 1)); done
+if [ "$_ent" -gt 0 ] && [ -z "${_risky:-}" ]; then
+    note "$_ent boot menu entr$( [ "$_ent" -eq 1 ] && echo y || echo ies ) in $ESP/loader/entries that Maze did not write" \
+         "Another system on this disk can keep its own there. Nothing here checks what they start."
+fi
+for _f in "$ESP"/EFI/Linux/*.efi.extra.d; do
+    [ -d "$_f" ] && note "Extra files are loaded together with a kernel image: $(printf '%s' "${_f##*/}" | maze_clean_word)" \
+        "Maze does not create this folder."
+done
 
 # Boot counting: a kernel that fails to start /etc/kernel/tries times in a row
 # is skipped by the menu (maze-boot-good.service says when a start succeeded).
@@ -292,7 +353,7 @@ fi
 for _f in "$ESP"/EFI/Linux/*+0-*.efi; do
     [ -f "$_f" ] || continue
     maze_uki_ours "$_f" "$CRT" "$KEYDIR/trusted-ukis" || continue
-    _bk="$(objcopy -O binary --only-section=.uname "$_f" /dev/stdout 2>/dev/null | tr -d '\0' | tr -d '[:space:]')"
+    _bk="$(maze_uki_uname "$_f" || true)"
     note "Kernel ${_bk:-${_f##*/}} failed to start ${_tries:-3} times in a row; the boot menu starts another kernel" \
          "Once it is fixed (or if the failures were power cuts), give it new tries:" \
          "sudo maze-sb-sign --retry-kernels"
@@ -331,7 +392,7 @@ else
 
     TARGET=""
     if [ -r "$GRUB.maze-kver" ]; then
-        TARGET="$(tr -d '[:space:]' < "$GRUB.maze-kver" 2>/dev/null || true)"
+        TARGET="$(maze_clean_word < "$GRUB.maze-kver" 2>/dev/null || true)"
     fi
 
     if [ -z "$TARGET" ]; then
@@ -354,8 +415,7 @@ else
         # which is the worst possible moment to cry wolf.
         _guname=""
         if command -v objcopy >/dev/null 2>&1; then
-            _guname="$(objcopy -O binary --only-section=.uname "$GRUB" /dev/stdout 2>/dev/null \
-                        | tr -d '\0' | tr -d '[:space:]')"
+            _guname="$(maze_uki_uname "$GRUB" || true)"
         fi
         if [ -n "$_guname" ]; then
             if [ "$_guname" = "$TARGET" ]; then
@@ -383,7 +443,16 @@ fi # legacy section 3
 # monitor hangs off it). maze-sb-sign already steers around a kernel DKMS could
 # not build for; this proves the result, and reports that fallback while it is
 # active.
-if [ -n "${TARGET:-}" ] && [ -f "/usr/lib/modules/$TARGET/vmlinuz" ] \
+# (Only with an NVIDIA graphics card in the machine: the package alone, without
+# one, takes no driver away from anything.)
+nvidia_card() {
+    for _pv in /sys/bus/pci/devices/*/vendor; do
+        [ "$(cat "$_pv" 2>/dev/null)" = 0x10de ] || continue
+        case "$(cat "${_pv%vendor}class" 2>/dev/null)" in 0x03*) return 0 ;; esac
+    done
+    return 1
+}
+if [ -n "${TARGET:-}" ] && [ -f "/usr/lib/modules/$TARGET/vmlinuz" ] && nvidia_card \
    && [ -f /usr/lib/modprobe.d/nvidia-utils.conf ] && command -v modinfo >/dev/null 2>&1; then
     if modinfo -k "$TARGET" -n nvidia >/dev/null 2>&1; then
         _nv_missing=""
@@ -410,8 +479,8 @@ elif [ ! -r "$CRT" ]; then
     skip "No MOK certificate - this machine was not set up for Secure Boot"
 elif [ ! -s "$GRUB" ]; then
     : # already reported above
-elif ! command -v sbverify >/dev/null 2>&1; then
-    skip "sbverify missing - signature not checked (pacman -S sbsigntools)"
+elif [ "$SIGCHECK" = 0 ]; then
+    skip "Signature not checked"
 elif maze_signed_by "$GRUB" "$CRT"; then
     ok "grubx64.efi is signed with the machine MOK key"
 else
@@ -441,7 +510,7 @@ fw_revocations() {
 # Prints "component gen<min" when the firmware has revoked image $1.
 fw_revoked() {
     command -v objcopy >/dev/null 2>&1 || return 1
-    _have="$(objcopy -O binary --only-section=.sbat "$1" /dev/stdout 2>/dev/null \
+    _have="$(maze_pe_section "$1" .sbat \
               | tr -d '\0' | awk -F, 'NF >= 2 && $2 ~ /^[0-9]+$/ { print $1 "," $2 }')"
     [ -n "$_have" ] || return 1
     for _rl in $(fw_revocations); do
@@ -511,7 +580,9 @@ elif ! mokutil --sb-state 2>/dev/null | grep -qi 'secureboot[[:space:]]*enabled'
     skip "Secure Boot is off in firmware - signatures are not required"
 elif [ ! -r "$KEYDIR/MOK.cer" ]; then
     skip "No MOK.cer - enrolment state not verified"
-elif mokutil --test-key "$KEYDIR/MOK.cer" 2>/dev/null | grep -qi 'already enrolled'; then
+elif [ "$RETIRED" = 1 ]; then
+    skip "Secure Boot is on; the images are signed with another key this machine trusts (see above)"
+elif mokutil --test-key "$KEYDIR/MOK.cer" 2>/dev/null | grep -qiE 'already (enrolled|in db)'; then
     ok "Secure Boot is on and the machine key is enrolled"
 elif [ "$(tail -c +5 /sys/firmware/efi/efivars/MokSBStateRT-605dab50-e046-4300-abb6-3dd810dd8b23 2>/dev/null \
           | od -An -tu1 -N1 | tr -d '[:space:]')" = 1 ]; then
@@ -616,7 +687,41 @@ if [ ! -r "$CMDLINE_FILE" ]; then
     bad "/etc/kernel/cmdline is missing" \
         "This is where the kernel command line comes from when the UKI is built." \
         "Restore the cmdline from the install, then: sudo maze-boot-check --repair"
-elif grep -q 'cryptdevice=\|rd.luks' "$CMDLINE_FILE" 2>/dev/null; then
+fi
+# As ukify reads it: lines starting with # are left out.
+_file_cmd="$(grep -v '^#' "$CMDLINE_FILE" 2>/dev/null | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+# What the next start uses is the command line INSIDE the boot image, not the
+# file. After an edit without a rebuild the two differ, and checking the file
+# called a machine safe whose image still had the broken line.
+_img=""
+if [ "$LAYOUT" = maze ]; then
+    [ -n "${TARGET:-}" ] && _img="$(uki_for "$TARGET" || true)"
+else
+    _img="$GRUB"
+fi
+CMDLINE=""
+[ -n "$_img" ] && CMDLINE="$(maze_pe_section "$_img" .cmdline 2>/dev/null | tr '\0' ' ' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+if [ -z "$CMDLINE" ]; then
+    CMDLINE="$_file_cmd"
+# (ukify adds systemd.machine_id= on its own.)
+elif [ -n "$_file_cmd" ] && [ "$(printf '%s' "$CMDLINE" | sed 's/ *systemd\.machine_id=[^ ]*//g')" \
+                              != "$(printf '%s' "$_file_cmd" | sed 's/ *systemd\.machine_id=[^ ]*//g')" ]; then
+    note "/etc/kernel/cmdline was changed, but the boot image still has the previous command line" \
+         "The next start uses the previous one. To put the change in:" \
+         "sudo maze-initramfs-rebuild"
+fi
+# The same for the initramfs configuration.
+if [ -n "$_img" ]; then
+    for _c in /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; do
+        [ -f "$_c" ] && [ "$_c" -nt "$_img" ] || continue
+        note "$_c is newer than the boot image" \
+             "The next start uses the initramfs built before that change. To put it in:" \
+             "sudo maze-initramfs-rebuild"
+        break
+    done
+fi
+
+if printf '%s\n' "$CMDLINE" | grep -q 'cryptdevice=\|rd.luks'; then
     # HOOKS as mkinitcpio itself ends up with it: /etc/mkinitcpio.conf first,
     # then every /etc/mkinitcpio.conf.d/*.conf in order, the last assignment
     # winning. Reading only the main file passed a drop-in that replaces HOOKS
@@ -631,7 +736,9 @@ elif grep -q 'cryptdevice=\|rd.luks' "$CMDLINE_FILE" 2>/dev/null; then
     # on — a check that cannot tell must not claim the machine is broken.
     _hooks="" _hooks_from=""
     _mk_files=""
-    for _c in /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; do
+    # mkinitcpio's own order: every *.conf in the directory, version-sorted.
+    for _c in /etc/mkinitcpio.conf \
+              $(find -L /etc/mkinitcpio.conf.d -maxdepth 1 -type f -name '*.conf' 2>/dev/null | sort -uV); do
         [ -r "$_c" ] || continue
         _mk_files="$_mk_files $_c"
         grep -qE '^[[:space:]]*HOOKS\+?=' "$_c" 2>/dev/null && _hooks_from="$_c"
@@ -646,13 +753,21 @@ elif grep -q 'cryptdevice=\|rd.luks' "$CMDLINE_FILE" 2>/dev/null; then
     _hooks="$(printf '%s' "$_hooks" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
     # The two hooks read different parameters: `encrypt` wants cryptdevice=,
     # `sd-encrypt` wants rd.luks.*. The wrong pair asks for nothing at boot.
-    _want=encrypt
-    grep -q 'cryptdevice=' "$CMDLINE_FILE" 2>/dev/null || _want=sd-encrypt
-    case " $_hooks " in
-        "  ")
+    # Either pair will do; a parameter left over for the other hook is ignored.
+    _want=""; _found=""
+    if printf '%s\n' "$CMDLINE" | grep -q 'cryptdevice='; then
+        _want=encrypt
+        case " $_hooks " in *" encrypt "*) _found=encrypt ;; *" encryptssh "*) _found=encryptssh ;; esac
+    fi
+    if [ -z "$_found" ] && printf '%s\n' "$CMDLINE" | grep -q 'rd\.luks'; then
+        _want="${_want:-sd-encrypt}"
+        case " $_hooks " in *" sd-encrypt "*) _found=sd-encrypt ;; esac
+    fi
+    case "$_found: $_hooks " in
+        ":  ")
             skip "LUKS root: could not read HOOKS from the mkinitcpio configuration - encrypt hook not verified" ;;
-        *" $_want "*)
-            ok "LUKS root: the $_want hook is configured in the initramfs (${_hooks_from:-?})" ;;
+        ?*:*)
+            ok "LUKS root: the $_found hook is configured in the initramfs (${_hooks_from:-?})" ;;
         *" encrypt "*|*" sd-encrypt "*)
             bad "LUKS root: the cmdline needs the '$_want' hook, but HOOKS (${_hooks_from}) has the other one" \
                 "Each hook ignores the other's parameters: the disk would never be unlocked." \
@@ -662,34 +777,41 @@ elif grep -q 'cryptdevice=\|rd.luks' "$CMDLINE_FILE" 2>/dev/null; then
                 "The machine boots, cannot unlock its disk, and never asks for the passphrase." \
                 "Add '$_want' to HOOKS in ${_hooks_from:-/etc/mkinitcpio.conf}, then: sudo maze-boot-check --repair" ;;
     esac
+elif lsblk -nso TYPE "$(findmnt -no SOURCE / 2>/dev/null | sed 's/\[.*\]$//')" 2>/dev/null | grep -qx crypt \
+     && ! grep -qsE '^[[:space:]]*(HOOKS\+?=.*)?[( ]?(systemd|sd-encrypt)([[:space:])]|$)' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf; then
+    # (With the systemd hooks the disk can be found without any parameter.)
+    bad "Root is on an encrypted disk, but the command line in the boot image has no cryptdevice=" \
+        "The machine starts and never asks for the passphrase." \
+        "Put cryptdevice=UUID=<disk>:<name> root=/dev/mapper/<name> back in /etc/kernel/cmdline, then: sudo maze-initramfs-rebuild"
 else
     skip "Root is not encrypted - encrypt hook not required"
 fi
 
 # --- 8) do the cmdline's devices actually exist? ----------------------------
 
-if [ -r "$CMDLINE_FILE" ]; then
+if [ -n "$CMDLINE" ]; then
     # Only a UUID= or PARTUUID= that starts a value (root=UUID=…,
     # cryptdevice=UUID=…:name, resume=PARTUUID=…). The old pattern also took the
     # "UUID=" inside "PARTUUID=", looked a partition UUID up as a file-system
     # UUID, never found it, and held off shutdown for a healthy machine.
-    # udev names both link directories in lower case.
+    # Compared in lower case on both sides: udev writes a FAT volume id
+    # ("1A2B-3C4D") in upper case.
     _missing=""
-    for _ref in $(tr '[:space:]' '\n' < "$CMDLINE_FILE" \
+    for _ref in $(printf '%s\n' "$CMDLINE" | tr '[:space:]' '\n' \
                     | grep -oE '(^|[=:,])(PART)?UUID=[0-9a-fA-F-]+' \
-                    | sed 's/^[=:,]//' | tr '[:upper:]' '[:lower:]' | sort -u); do
+                    | sed 's/^[=:,]//' | tr 'A-Z' 'a-z' | sort -u); do
         case "$_ref" in
             partuuid=*) _id="${_ref#partuuid=}"; _dir=/dev/disk/by-partuuid ;;
             uuid=*)     _id="${_ref#uuid=}";     _dir=/dev/disk/by-uuid ;;
             *) continue ;;
         esac
         [ -n "$_id" ] || continue
-        [ -e "$_dir/$_id" ] || _missing="$_missing ${_ref%%=*}=$_id"
+        ls "$_dir" 2>/dev/null | tr 'A-Z' 'a-z' | grep -Fxq -- "$_id" || _missing="$_missing ${_ref%%=*}=$_id"
     done
     if [ -n "$_missing" ]; then
         bad "Devices named in the cmdline do not exist on this machine:$_missing" \
             "If a disk was replaced or reformatted, boot will not find the root." \
-            "Fix /etc/kernel/cmdline, then: sudo maze-boot-check --repair"
+            "Fix /etc/kernel/cmdline if it names them, then: sudo maze-boot-check --repair"
     else
         ok "Every UUID in the cmdline resolves to a present device"
     fi
@@ -732,7 +854,10 @@ if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = "btrfs" ] && command -v btrfs >/dev
     _def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
     # subvol= or subvolid=, as any component of rootflags= (same rule as
     # maze-snapshots >= 1.1.0-9). `rootflags=subvolid=256` pins the root too.
-    if grep -qsE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' "$CMDLINE_FILE"; then
+    if grep -qsE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' <<CMD
+$CMDLINE
+CMD
+    then
         skip "Root subvolume is pinned in the cmdline - snapper rollback will NOT take effect (see maze-enable-rollback)"
     elif [ -z "$_def_id" ] || [ -z "$_cur_id" ]; then
         skip "Could not read the btrfs default subvolume"
@@ -742,7 +867,23 @@ if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = "btrfs" ] && command -v btrfs >/dev
         # maze-rollback just moved the default on purpose. Calling that a
         # failure — and printing the set-default that silently cancels it, as
         # this check used to — undoes the rollback the user asked for.
-        ok "Rollback staged: next boot uses subvolume $_def_id ($_staged) - undo with: sudo maze-rollback --undo"
+        #
+        # The ESP is not part of a snapshot: the menu still starts the kernel
+        # of today, with the modules of the snapshot. If it has none for that
+        # kernel, /boot cannot be mounted and the start ends in emergency mode.
+        _sn="${_staged%/snapshot}"; _sn="/.snapshots/${_sn##*/}/snapshot/usr/lib/modules"
+        if [ -z "${TARGET:-}" ] || [ -f "$_sn/$TARGET/vmlinuz" ] || [ -f "$_sn/.maze-kept/$TARGET/vmlinuz" ]; then
+            ok "Rollback staged: next boot uses subvolume $_def_id ($_staged) - undo with: sudo maze-rollback --undo"
+        else
+            _alt=""
+            for _d in "$_sn"/*/vmlinuz; do
+                [ -f "$_d" ] || continue
+                _d="${_d%/vmlinuz}"; uki_for "${_d##*/}" >/dev/null && _alt="$_alt ${_d##*/}"
+            done
+            bad "The staged rollback ($_staged) has no modules for kernel $TARGET, which the next start uses" \
+                "The start would end in emergency mode.${_alt:+ Kernels it does have: press Space at start and pick$_alt.}" \
+                "sudo maze-rollback --undo"
+        fi
     else
         bad "btrfs default subvolume is $_def_id, but / is running from $_cur_id" \
             "Nothing pins the subvolume in the cmdline, so the next boot mounts the wrong tree." \
@@ -754,10 +895,10 @@ fi
 
 if [ ! -r "$CRT" ]; then
     :
-elif grep -qs '^[[:space:]]*layout[[:space:]]*=[[:space:]]*uki' /etc/kernel/install.conf; then
+elif maze_layout_is_uki; then
     ok "kernel-install layout=uki"
 else
-    bad "/etc/kernel/install.conf does not set 'layout=uki'" \
+    bad "kernel-install is not set to 'layout=uki' (/etc/kernel/install.conf, install.conf.d)" \
         "Without it kernel updates build no UKI and never reach the boot chain." \
         "echo layout=uki | sudo tee -a /etc/kernel/install.conf"
 fi
@@ -776,9 +917,11 @@ if [ -n "${_avail:-}" ]; then
     done
     [ "$_biggest" -eq 0 ] && _biggest=102400   # assume ~100 MB when nothing to measure
     if [ "$_avail" -lt "$_biggest" ]; then
-        bad "Not enough room on the ESP for the next UKI ($((_avail / 1024)) MB free, ~$((_biggest / 1024)) MB needed)" \
-            "The next kernel update will not be able to write its image." \
-            "sudo maze-sb-sign --force-bootloader   (prunes UKIs no kernel uses)"
+        # Not a failure: what is on the ESP now starts. A rebuild without room
+        # is refused before it replaces anything (85-maze-sb-trust.install).
+        note "Not enough room on the ESP for the next kernel image ($((_avail / 1024)) MB free, ~$((_biggest / 1024)) MB needed)" \
+            "This machine starts, but the next kernel update cannot write its image. Make room on $ESP;" \
+            "sudo maze-sb-sign --drop-kept   frees the kept previous kernel, if there is one."
     else
         ok "ESP has enough free space ($((_avail / 1024)) MB)"
     fi
@@ -793,6 +936,7 @@ _shadow=""
 for _f in /etc/pacman.d/hooks/85-maze-kernel-install.hook \
           /etc/pacman.d/hooks/zz-maze-secureboot.hook \
           /etc/pacman.d/hooks/zzz-maze-boot-verify.hook \
+          /etc/kernel/install.d/85-maze-sb-trust.install \
           /etc/kernel/install.d/95-maze-sb-sign.install \
           /etc/systemd/system/maze-sb-resign.service \
           /etc/systemd/system/maze-sb-resign.path \
@@ -835,12 +979,27 @@ if [ "$_kernels_n" -lt 2 ]; then
 else
     ok "Every installed kernel can be chosen in the boot menu (press Space at start)"
 fi
-if ! command -v efibootmgr >/dev/null 2>&1 || [ ! -d /sys/firmware/efi/efivars ]; then
+# (Also when the kernel runs without EFI runtime services, efi=noruntime or a
+# real-time kernel: the directory is there and the list is empty.)
+if ! command -v efibootmgr >/dev/null 2>&1 || [ ! -d /sys/firmware/efi/efivars ] \
+   || ! efibootmgr 2>/dev/null | grep -q '^BootOrder\|^Boot[0-9A-Fa-f]\{4\}'; then
     skip "Could not read the firmware boot entries"
 else
     # shellcheck disable=SC2018,SC2019  # ASCII ranges on purpose: [:upper:] follows the locale (Turkish dotless i)
     _ev="$(efibootmgr -v 2>/dev/null | tr 'A-Z' 'a-z')"
-    if printf '%s\n' "$_ev" | grep -F 'maze linux	' | grep -Fq '\efi\maze\shimx64.efi'; then
+    # The first "Maze Linux" entry of this ESP in the boot order is the one that
+    # starts. A second, right one behind it does not help.
+    _pg="$(lsblk -no PARTUUID "$(findmnt -no SOURCE --target "$ESP" 2>/dev/null)" 2>/dev/null | head -n 1 | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
+    _mf=""
+    for _bn in $(printf '%s\n' "$_ev" | sed -n 's/^bootorder: *//p' | tr ',' ' '); do
+        _mf="$(printf '%s\n' "$_ev" | grep "^boot$_bn" | grep -F 'maze linux	' | grep -F -- "$_pg" | head -n 1)"
+        [ -z "$_mf" ] || break
+    done
+    if [ -n "$_mf" ] && ! printf '%s\n' "$_mf" | grep -Fq '\efi\maze\shimx64.efi'; then
+        bad "The first firmware entry \"Maze Linux\" does not start the Maze boot menu" \
+            "It starts something else, which Secure Boot may refuse." \
+            "sudo maze-sb-sign"
+    elif printf '%s\n' "$_ev" | grep -F 'maze linux	' | grep -Fq '\efi\maze\shimx64.efi'; then
         ok "Firmware entry \"Maze Linux\" starts \\EFI\\maze\\shimx64.efi"
     elif [ -s "$ESP/EFI/BOOT/BOOTX64.EFI" ] && [ -e "$ESP/EFI/BOOT/.maze" ]; then
         skip "No \"Maze Linux\" firmware entry - the machine starts through the removable path EFI/BOOT"
@@ -885,7 +1044,7 @@ elif [ ! -s "$_reco_img" ] || [ ! -s "$_reco_shim" ]; then
 else
     _rk=""
     if [ -r "$_reco_dir/.maze-kver" ]; then
-        _rk="$(tr -d '[:space:]' < "$_reco_dir/.maze-kver" 2>/dev/null || true)"
+        _rk="$(maze_clean_word < "$_reco_dir/.maze-kver" 2>/dev/null || true)"
     fi
     if [ -n "$_rk" ] && [ ! -d "/usr/lib/modules/$_rk" ]; then
         # Same class of bug as a stale grubx64.efi: an image whose modules were
@@ -893,7 +1052,7 @@ else
         bad "Recovery image is for kernel $_rk, which is no longer installed" \
             "Selecting it would boot a kernel with no modules." \
             "sudo maze-sb-sign"
-    elif ! maze_signed_by "$_reco_img" "$CRT"; then
+    elif [ "$SIGCHECK" = 1 ] && ! maze_signed_by "$_reco_img" "$CRT"; then
         bad "Recovery image is not signed with the machine MOK key" \
             "shim would refuse it, so the entry is a dead end." \
             "sudo maze-sb-sign"
@@ -960,12 +1119,12 @@ flush
 # Printed straight out rather than buffered: de-duplicating needs a pipeline,
 # and a pipeline's subshell cannot write back into $report. No temp file, so
 # nothing to race or clean up.
-printf '%s' "$FIXES" | sort -u | sed '/^$/d; s/^/  /'
+printf '%s' "$FIXES" | plain | sort -u | sed '/^$/d; s/^/  /'
 echo
 
 if [ "$USE_FLAG" = 1 ]; then
     mkdir -p "$FLAG_DIR" 2>/dev/null || true
-    printf '%s' "$FAILURES" > "$FLAG" 2>/dev/null || true
+    printf '%s' "$FAILURES" | plain > "$FLAG" 2>/dev/null || true
     # The whole protective mechanism is the flag: maze-boot-guard.path exists
     # only to notice this file and hold a shutdown inhibitor. `|| true` above
     # means a write failure here (a read-only /var, a full disk — the same

@@ -9,3 +9,16 @@ Type=oneshot
 # carry that forward. Do not let it show up as a failed unit as well.
 SuccessExitStatus=0 1
 ExecStart=/usr/bin/maze-boot-check --quiet
+TimeoutStartSec=15min
+# Reads boot files anyone with the disk in hand can write; changes nothing
+# outside /var and /run.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

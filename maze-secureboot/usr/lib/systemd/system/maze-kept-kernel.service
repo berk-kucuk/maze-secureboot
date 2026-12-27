@@ -6,7 +6,7 @@
 Description=Modules for the kept previous kernel (Maze)
 Documentation=file:///usr/lib/maze-secureboot/keep-kernel
 DefaultDependencies=no
-ConditionPathExists=!/usr/lib/modules/%v/modules.dep
+ConditionPathExists=!/usr/lib/modules/%v/vmlinuz
 After=systemd-remount-fs.service
 # kmod-static-nodes: its condition (modules.devname) must see the mounted
 # modules, or /dev/fuse, /dev/net/tun & co. are not created for this start.

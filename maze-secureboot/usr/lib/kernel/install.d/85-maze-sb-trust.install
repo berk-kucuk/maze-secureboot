@@ -32,6 +32,53 @@ elif [ -n "$IMAGE" ] && [ "${IMAGE%.efi}" != "$IMAGE" ] && [ -f "$IMAGE" ]; then
 fi
 [ -n "$SRC" ] || exit 0
 
-/usr/bin/maze-sb-sign --trust "$KVER" "$SRC" >/dev/null 2>&1 \
-    || echo "85-maze-sb-trust: WARNING - could not record the new UKI for $KVER; maze-sb-sign will refuse to sign it" >&2
+# No boot partition mounted: the image would be written to a plain /boot
+# directory on the root disk and the machine would go on starting the old one.
+if [ -r /var/lib/maze-secureboot/MOK.key ]; then
+    # shellcheck source=/dev/null  # shipped by this package
+    . /usr/lib/maze-secureboot/esp.sh
+    if ! maze_find_esp >/dev/null; then
+        echo "85-maze-sb-trust: ERROR - the EFI partition is not mounted; no boot image written for $KVER" >&2
+        echo "85-maze-sb-trust:   Mount it (sudo mount /boot), then: sudo maze-initramfs-rebuild" >&2
+        exit 1
+    fi
+fi
+
+# The staged build is also signed here, so the ESP only ever receives a finished
+# image (see maze-sb-sign --trust). A UKI handed in from elsewhere is not ours
+# to change in place.
+SIGN=""
+[ "$SRC" = "${KERNEL_INSTALL_STAGING_AREA:-}/uki.efi" ] && SIGN="--sign"
+rc=0
+/usr/bin/maze-sb-sign --trust "$KVER" "$SRC" $SIGN >/dev/null || rc=$?
+if [ "$rc" = 3 ]; then
+    # The stored key is not trusted any more (rolled back to before a key
+    # rotation): the image in place starts, one signed with this key would not.
+    echo "85-maze-sb-trust: ERROR - keeping the boot image of $KVER that is on the ESP" >&2
+    exit 1
+elif [ "$rc" != 0 ]; then
+    echo "85-maze-sb-trust: WARNING - could not record the new UKI for $KVER; maze-sb-sign will refuse to sign it" >&2
+fi
+
+# 90-uki-copy.install deletes the image it replaces BEFORE it copies the new
+# one. On an ESP without room that left neither, and a rebuild of every kernel
+# (a firmware update does that) left the machine with nothing to start. So
+# check first; stopping here keeps the image that is there.
+UKI_DIR="${KERNEL_INSTALL_BOOT_ROOT:-}/EFI/Linux"
+NAME="${KERNEL_INSTALL_ENTRY_NAME:-${KERNEL_INSTALL_ENTRY_TOKEN:-}-$KVER}"
+if [ -n "${KERNEL_INSTALL_BOOT_ROOT:-}" ] && [ -d "$KERNEL_INSTALL_BOOT_ROOT" ]; then
+    need=$(( $(wc -c < "$SRC") / 1024 + 1024 ))
+    have="$(df -Pk "$KERNEL_INSTALL_BOOT_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+    case "$have" in ''|*[!0-9]*) exit 0 ;; esac
+    for f in "$UKI_DIR/$NAME.efi" "$UKI_DIR/$NAME+"*.efi; do
+        [ -f "$f" ] && have=$(( have + $(wc -c < "$f") / 1024 ))
+    done
+    if [ "$have" -lt "$need" ]; then
+        echo "85-maze-sb-trust: ERROR - not enough room on $KERNEL_INSTALL_BOOT_ROOT for the boot image of $KVER" >&2
+        echo "85-maze-sb-trust:   ($((need / 1024)) MB needed, $((have / 1024)) MB available). Nothing was replaced: the image that" >&2
+        echo "85-maze-sb-trust:   is there still starts. Free some space on that partition and run:" >&2
+        echo "85-maze-sb-trust:   sudo maze-initramfs-rebuild    (sudo maze-sb-sign --drop-kept frees a kept kernel)" >&2
+        exit 1
+    fi
+fi
 exit 0

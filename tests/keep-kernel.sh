@@ -81,5 +81,20 @@ check "back to the running version: no copy of an installed one" "7.3.10-arch1-1
 upgrade linux 7.3.9-arch1-1 ""
 check "kernel package removed: nothing left behind" "" "$(kept)"
 
+# An update cut off after the old files were deleted: depmod's modules.dep is
+# left, no package owns it. Then an update of ANOTHER kernel runs.
+reset; inst linux 7.3.10-arch1-1; inst linux-lts 6.18.71-2-lts; running 7.3.10-arch1-1
+echo linux | sh "$KK" save
+rm -f "$M/7.3.10-arch1-1/vmlinuz" "$M/7.3.10-arch1-1/pkgbase"
+printf '#!/bin/sh\n[ "$1" = -Qq ]\n' > "$T/bin/pacman"      # every package still listed
+upgrade linux-lts 6.18.71-2-lts 6.18.72-1-lts
+check "cut-off update: the only modules survive another kernel's update" "x" "$(cat "$M/.maze-keep/7.3.10-arch1-1/vmlinuz" 2>&1)"
+sh "$KK" mount >/dev/null
+check "  and are mounted although modules.dep is there" "x" "$(cat "$M/7.3.10-arch1-1/vmlinuz" 2>&1)"
+umount "$M/7.3.10-arch1-1"; sh "$KK" umount
+mkdir "$M/7.3.8-arch1-1"; sh "$KK" umount 7.3.8-arch1-1
+check "a mount point left at shutdown is removed" "gone" "$([ -d "$M/7.3.8-arch1-1" ] && echo there || echo gone)"
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/pacman"
+
 [ "$FAILED" = 0 ] && echo "all passed"
 exit "$FAILED"

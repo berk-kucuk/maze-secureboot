@@ -42,7 +42,6 @@ CRT="$KEYDIR/MOK.crt"
 CER="$KEYDIR/MOK.cer"
 ROT="$KEYDIR/rotate"
 STATE="$ROT/state"
-LOCKFILE=/run/lock/maze-sb-sign.lock
 SIGNER=/usr/bin/maze-sb-sign
 
 say()  { echo "$SELF: $*"; }
@@ -162,7 +161,7 @@ install_keypair() { # key crt cer
     mv -f "$KEY.tmp" "$KEY" && mv -f "$CRT.tmp" "$CRT" && mv -f "$CER.tmp" "$CER"
 }
 
-lock()   { mkdir -p /run/lock; exec 9>"$LOCKFILE"; flock 9; }
+lock()   { maze_lock || exit 1; }
 unlock() { exec 9>&-; }
 
 run_signer() { # extra args...
@@ -261,8 +260,15 @@ do_switch() {
         || die "the CURRENT key is no longer enrolled — refusing to touch anything"
 
     lock
+    # Cut off right after the new pair was put in place, before that was noted:
+    # the "current" key is the new one already, and copying it over the backup
+    # would lose the old one for good.
+    if [ -s "$ROT/old.key" ] && cmp -s "$CRT" "$ROT/new.crt"; then
+        :
+    else
     ( umask 077; cp -f "$KEY" "$ROT/old.key" && cp -f "$CRT" "$ROT/old.crt" && cp -f "$CER" "$ROT/old.cer" ) \
         || { unlock; die "could not back up the current key; nothing was changed"; }
+    fi
     install_keypair "$ROT/new.key" "$ROT/new.crt" "$ROT/new.cer" \
         || { install_keypair "$ROT/old.key" "$ROT/old.crt" "$ROT/old.cer" || true
              unlock; die "could not install the new key; the old key is back in place"; }

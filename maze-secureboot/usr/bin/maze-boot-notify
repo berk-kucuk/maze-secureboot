@@ -8,7 +8,9 @@ FLAG=/var/lib/maze/boot-unsafe
 [ -e "$FLAG" ] || exit 0
 command -v notify-send >/dev/null 2>&1 || exit 0
 
-body="$(head -n 4 "$FLAG" 2>/dev/null)"
+# Plain text only: it comes from file names on the boot partition too, and the
+# notification body understands markup.
+body="$(head -n 4 "$FLAG" 2>/dev/null | LC_ALL=C tr -cd '\n -~' | tr -d '<>&')"
 
 # Critical urgency so the notification stays on screen until dismissed — this is
 # not something to miss while scrolling past a toast.
@@ -25,4 +27,5 @@ ${body}
 To repair it, run in a terminal:
     sudo maze-boot-check --repair
 
-Shutting down is still allowed — the shutdown dialog will ask you to confirm."
+If shutting down is refused and you need to:
+    sudo systemctl poweroff -i"

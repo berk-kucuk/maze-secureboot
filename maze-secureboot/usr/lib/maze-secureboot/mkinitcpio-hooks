@@ -23,8 +23,11 @@
 # Masking it with a /dev/null symlink in /etc/pacman.d/hooks is pacman's own
 # mechanism for this (alpm-hooks(5)): a same-named file in the higher-priority
 # directory overrides /usr/share/libalpm/hooks, and /dev/null disables it.
-# 60-mkinitcpio-remove.hook goes with it: with empty presets it deletes nothing,
-# and maze-sb-sign already removes the UKI of an uninstalled kernel.
+# 60-mkinitcpio-remove.hook goes with it: maze-sb-sign already removes the UKI of
+# an uninstalled kernel. It is not harmless either: mkinitcpio takes an EMPTY
+# PRESETS=() for "not set" and then removes /boot/vmlinuz-<pkgbase> and
+# /boot/initramfs-<pkgbase>*.img — on an ESP shared with another Arch system,
+# that system's kernel. So the installer masks both before its first upgrade.
 #
 # WHEN IT IS SAFE — decided from the presets, never assumed
 # ---------------------------------------------------------

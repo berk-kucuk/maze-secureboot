@@ -14,6 +14,13 @@ Target = linux-hardened
 Target = linux-rt
 Target = linux-rt-lts
 
+# Every other kernel package (linux-cachyos, a self-built one).
+[Trigger]
+Type = Path
+Operation = Upgrade
+Operation = Remove
+Target = usr/lib/modules/*/vmlinuz
+
 [Action]
 Description = Keeping the current kernel's modules as a way back (Maze)...
 When = PreTransaction

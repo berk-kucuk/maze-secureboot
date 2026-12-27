@@ -26,16 +26,16 @@ this package, so every existing Maze install picks it up on the next
 
 | Path | Role |
 |---|---|
-| `/usr/bin/maze-sb-sign` | Signs the UKI with the machine MOK, installs it as `EFI/BOOT/grubx64.efi` (shim's second stage), keeps shim current (see *Shim updates* below), keeps a rollback copy, prunes stale UKIs. Also keeps the firmware entries: "Maze Linux (recovery kernel)" via shim, plus **"Maze Linux (no shim, Secure Boot off)"** and "Maze Linux (recovery kernel, no shim)", which start the UKIs directly — the way in if shim itself ever breaks (disable Secure Boot, pick it from the firmware boot menu). All appended at the end of BootOrder. `flock`-serialised. |
+| `/usr/bin/maze-sb-sign` | Signs the UKIs in `EFI/Linux` and systemd-boot (as `EFI/maze/grubx64.efi`, shim's second stage) with the machine MOK, sets the menu's default kernel, keeps shim current (see *Shim updates* below), prunes stale UKIs. Keeps two firmware entries: "Maze Linux" (shim → boot menu) and, last in BootOrder, **"Maze Linux (no shim, Secure Boot off)"** — the way in if shim itself ever breaks (disable Secure Boot, pick it from the firmware boot menu). With `layout=uki` it never signs a loose kernel: a signed kernel without its initramfs starts with anyone's. `flock`-serialised. |
 | `/usr/bin/maze-kernel-install-add` | Runs `kernel-install add` for each upgraded kernel — the step stock Arch never performs. |
 | `/usr/share/libalpm/hooks/85-maze-kernel-install.hook` | Fires on `usr/lib/modules/*/vmlinuz`; rebuilds the UKI **before** the re-sign pass. |
 | `/usr/share/libalpm/hooks/zz-maze-secureboot.hook` | Idempotent re-sign after kernel/nvidia/dkms/mkinitcpio/systemd changes. |
 | `/usr/bin/maze-sb-rotate-key` | Opt-in, never run automatically. Replaces the machine MOK key so every image ever signed with the old one stops booting (MOK has no revocation list). Staged `start` → `continue` → `continue` → `continue`, one MokManager confirmation and reboot per stage; boot images are only ever signed with an already-enrolled key, and the old key is deleted only after the new images have booted. `cancel` backs out of any stage. |
 | `/usr/bin/maze-sb-mok-cleanup` | Opt-in. Asks MokManager to stop trusting keys this machine no longer needs: the Maze **live-ISO key** (shared by every machine that enrolled it; the installed system never boots with it) and machine keys of earlier installs. Never touches the current key, a rotation in progress, or non-Maze keys, and refuses while any boot image still needs another key. `/usr/share/maze-secureboot/live-iso-mok.cer` identifies the ISO key. |
-| `/usr/lib/kernel/install.d/85-maze-sb-trust.install` | Records the sha256 of the UKI `kernel-install add` just built (in `/var/lib/maze-secureboot/trusted-ukis`), before it reaches the ESP. `maze-sb-sign` signs only UKIs listed there whose kernel is installed; anything else on the ESP is reported as REFUSED and left untouched. |
+| `/usr/lib/kernel/install.d/85-maze-sb-trust.install` | Signs the UKI `kernel-install add` just built while it is still in the staging directory, records its sha256 (in `/var/lib/maze-secureboot/trusted-ukis`), and stops the run, leaving the old image in place, when the new one would not fit on the ESP or the ESP is not mounted. `maze-sb-sign` signs only UKIs listed there whose kernel is installed; anything else on the ESP is reported as REFUSED and left untouched. |
 | `/usr/lib/kernel/install.d/95-maze-sb-sign.install` | Signs inline during every `kernel-install add`, including manual ones. |
-| `/usr/lib/maze-secureboot/kernel-install-add` | Wrapper both rebuild paths use. If `kernel-install add` fails but the new UKI provably reached the ESP (sha256 matches this run's build record), the failure came from a non-Maze plugin running after the boot image was in place — reported as a warning, not as "do NOT reboot". |
-| `/usr/lib/maze-secureboot/{sbcheck,esp}.sh` | Shared by every tool here: `maze_signed_by` (the strict "signed with this key" test, see below) and `maze_find_esp` (one ESP-detection rule, so the signer and the checker always look at the same partition). |
+| `/usr/lib/maze-secureboot/kernel-install-add` | Wrapper every rebuild path uses. Success is only believed when the new UKI is on the ESP. If `kernel-install add` fails but the new UKI provably reached the ESP (sha256 matches this run's build record), the failure came from a non-Maze plugin running after the boot image was in place — reported as a warning, not as "do NOT reboot". |
+| `/usr/lib/maze-secureboot/{sbcheck,esp}.sh` | Shared by every tool here: `maze_signed_by` (the strict "signed with this key" test, see below) and `maze_find_esp` (one ESP-detection rule, so the signer and the checker always look at the same partition), the lock, reading PE sections, and which version a kernel package name means. |
 | `/etc/kernel/install.d/99-uki-uefi-setup.install` → `/dev/null` | Masks virt-firmware's plugin, which registers UKIs as direct firmware entries (wrong on a shim chain) and, since 26.10, fails every `kernel-install add` with "shim binary needed but not found". |
 | `/usr/lib/systemd/system/maze-splash-sync.{service,path}` | Puts the chosen boot splash into the UKI. KDE's Boot Splash Screen module and `plymouth-set-default-theme` only write `/etc/plymouth/plymouthd.conf` and run the inert `mkinitcpio -P`, so on its own a new theme never reaches the boot image. The path unit sees the change and runs `maze-initramfs-rebuild`, once per actual theme change (the theme the UKI was built with is kept in `/var/lib/maze-secureboot/splash-theme`). A shutdown waits for a running rebuild instead of cutting it off, and every boot checks once more and finishes anything left over. |
 | `/usr/lib/systemd/system/maze-sb-resign.{service,path}` | Self-heal for kernel writes with no pacman transaction. When it fires during a pacman transaction (UKIs still being built), it waits for pacman to finish and signs the final state instead of failing on a half-built set. |
@@ -61,12 +61,19 @@ boot. The clearest case: a UKI that builds and signs perfectly but carries an
 initramfs with no `encrypt` hook on a LUKS root. It boots, cannot unlock its own
 disk, and no signer, hook or unit anywhere reports a problem.
 
-`maze-boot-check` verifies UKI coverage for every installed kernel, that
-`grubx64.efi` points at a kernel whose modules are still on disk, that it is
-byte-identical to the UKI it claims to be, its MOK signature, shim's presence,
-MOK enrolment when Secure Boot is actually on, the `encrypt` hook against a LUKS
-root, that the cmdline's UUIDs resolve to real devices, `layout=uki`, ESP
-headroom, and that nothing in `/etc` is shadowing the packaged files.
+`maze-boot-check` verifies UKI coverage for every installed kernel, that the
+default kernel's modules are still on disk, the MOK signatures of the menu and
+of every kernel, shim's presence, MOK enrolment when Secure Boot is actually on,
+that no extra menu entry adds unchecked files to a Maze kernel, the `encrypt`
+hook against a LUKS root, that the UUIDs in the command line resolve to real
+devices, that a staged rollback has modules for the kernel that will start,
+`layout=uki`, the firmware entry that is tried first, and that nothing in `/etc`
+is shadowing the packaged files. The command line is read out of the boot image,
+not from `/etc/kernel/cmdline`: that is what the next start uses.
+
+A `[FAIL]` means "the next start may not work" and holds off a shutdown. Low ESP
+space, a check that could not be made, or a protection that is off is a
+`[NOTE]`.
 
 ### What the guard does and does not stop
 
@@ -138,7 +145,8 @@ that cannot be undone:
 3. **Promotion:** the next start came up with Secure Boot on through
    `EFI/maze-trial` (systemd-stub's `StubImageIdentifier`): the candidate becomes
    the last known good and moves into `EFI/BOOT` and the recovery chain.
-4. **Rejection:** the next start came through `EFI/BOOT` instead. It is recorded
+4. **Rejection:** the next start came the usual way instead, twice in a row
+   (once can be a power cut at the disk password). It is recorded
    in `/var/lib/maze-secureboot/shim-rejected`; `sudo maze-sb-sign --retry-shim`
    offers it again. A firmware that ignores `BootNext` is treated the same way
    (the shim could not be tried safely).
@@ -204,7 +212,8 @@ package would install and change nothing, while looking applied.
 2. deletes the shadowing hooks, kernel-install plugin, units and drop-in
    (including the pre-`zz-` name `95-maze-secureboot.hook`);
 3. drops enablement symlinks left dangling by (2), reloads systemd, unmasks
-   `systemd-boot-update.service`, applies the preset;
+   `systemd-boot-update.service`, enables the units that are new (a unit you
+   switched off stays off);
 4. warns if `/etc/kernel/install.conf` has lost `layout=uki` on a machine that
    has a MOK key — that combination silently stops kernel updates from ever
    reaching the boot chain;
@@ -231,7 +240,7 @@ sudo pacman -S maze-secureboot
 1. Import and trust the Maze signing key:
 
    ```bash
-   curl -O https://mazerepo.berkkucukk.com.tr/packages/mazelinux.gpg
+   curl -O https://repo.mazelinux.com.tr/packages/mazelinux.gpg
    gpg --show-keys --with-fingerprint mazelinux.gpg
    sudo pacman-key --add mazelinux.gpg
    sudo pacman-key --lsign-key 7C4D515A6B930CB04794CEF6147C8159B3E2EE5F
@@ -244,7 +253,8 @@ sudo pacman -S maze-secureboot
    ```ini
    [mazelinux]
    SigLevel = Required DatabaseOptional
-   Server = https://mazerepo.berkkucukk.com.tr/packages
+   Server = https://repo.mazelinux.com.tr/packages
+   Server = https://repo2.mazelinux.com.tr/packages
    ```
 
 3. Sync and install:
@@ -277,27 +287,23 @@ makepkg -si
 Publish to `[mazelinux]` **before** bumping `maze-meta`, or `pacman -Syu` fails
 with "target not found" on every existing machine.
 
-## Boot-default pinning and rollback
+## Boot-default pinning and automatic fallback
 
 `maze-sb-sign` reads `/etc/maze/kernel-default` — the pkgbase pinned by
-`maze-kernel-helper set-default` — and installs **that** kernel's UKI as
-`grubx64.efi`. It used to always take the newest installed kernel, so every
-kernel install or update silently discarded the user's choice (the switcher had
-to warn about it after each `set-default`). The pin is advisory: if the pinned
-kernel is not installed, or has no UKI on the ESP, the signer falls back to the
-newest and says why.
+`maze-kernel-helper set-default` — and makes that kernel the boot menu's
+default (`LoaderEntryPreferred`). The pin is advisory: if the pinned kernel is
+not installed, or has no signed UKI on the ESP, the newest one that has starts
+and the signer says why.
 
-Because shim chainloads `grubx64.efi` and nothing else — there is no
-systemd-boot menu, and the sd-boot NVRAM entry is deliberately removed — a bad
-kernel used to leave no way back except a live USB. The signer now keeps the
-outgoing image as `grubx64.efi.maze-prev`, rotating it only when the kernel
-*version* changes (tracked in `grubx64.efi.maze-kver`), so the three
-signer invocations of a single kernel upgrade cannot overwrite the fallback with
-the image it is a fallback for. Recovery is a copy:
+Every new image gets three tries (`/etc/kernel/tries`). A start counts as good
+once `maze-boot-good.service` has seen the login screen or the desktop stay up;
+a kernel that fails three times in a row is skipped and the next one starts.
+`sudo maze-sb-sign --retry-kernels` gives it new tries. To pick a kernel by
+hand, press Space right after the firmware logo.
 
-```bash
-cp -f /boot/EFI/BOOT/grubx64.efi.maze-prev /boot/EFI/BOOT/grubx64.efi
-```
+Machines installed before 3.0 whose firmware did not start the new menu stay on
+the old chain (shim → one UKI as `EFI/BOOT/grubx64.efi`, with
+`grubx64.efi.maze-prev` as the previous one and a recovery entry).
 
 Stale UKIs are now pruned **before** signing as well as after. The after-only
 prune meant a run that kept failing could never reclaim the space causing the
@@ -332,6 +338,13 @@ sudo pacman -U --overwrite '/usr/lib/modules/<kver>/*' /var/cache/pacman/pkg/lin
 The next `settle` turns the kept copy into the real module tree. A mounted
 copy — the kept version, or the snapshot of an upgrade that was cut off — is
 never deleted or snapshotted over while it is in use.
+
+## After rolling back past a key rotation
+
+The signing key lives in the root file system, so a snapshot from before
+`maze-sb-rotate-key` brings the old one back while the machine trusts the new
+one. Nothing is signed then (the images in place keep starting) and
+`maze-boot-check` says how to trust the key again.
 
 ## Still not handled
 
