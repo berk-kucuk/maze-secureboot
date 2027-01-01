@@ -235,6 +235,52 @@ uki_for() {
     return 1
 }
 
+# A default that differs from the running root is expected right after
+# `maze-rollback <n>`: it records the root it left in
+# /.snapshots/.maze-rollback-previous-default (/var/lib/maze/... before
+# maze-snapshots 1.1.0-7). Accept it only when that record
+# names the running root AND the new default is a snapper snapshot that
+# actually contains an init — a stale record must not hide a broken default.
+staged_rollback_root() {  # $1 = default subvolume id; prints its path
+    _rec="$(cat /.snapshots/.maze-rollback-previous-default 2>/dev/null \
+            || cat /var/lib/maze/rollback-previous-default 2>/dev/null)"
+    [ -n "$_rec" ] && [ "$_rec" = "$_cur_id" ] || return 1
+    _path="$(btrfs inspect-internal subvolid-resolve "$1" / 2>/dev/null)"
+    case "$_path" in
+        */.snapshots/*/snapshot|.snapshots/*/snapshot) ;;
+        *) return 1 ;;
+    esac
+    # /.snapshots is the snapshot store (mounted from fstab by maze-snapshots),
+    # so <n>/snapshot under it is the same tree whichever root is running.
+    _n="${_path%/snapshot}"; _n="${_n##*/}"
+    [ -x "/.snapshots/$_n/snapshot/usr/lib/systemd/systemd" ] || return 1
+    printf '%s\n' "$_path"
+}
+
+# The way back from one: `maze-rollback --undo` in the snapshot makes the old
+# root the default again. It has looked into that root and picked a kernel with
+# modules there, and leaves "<running id> <default id> <kernel>" as its record.
+staged_undo() {  # $1 = default subvolume id, $2 = the menu's default kernel
+    read -r _ur _ud _uk 2>/dev/null < /.snapshots/.maze-rollback-undo || return 1
+    [ "$_ur" = "$_cur_id" ] && [ "$_ud" = "$1" ] || return 1
+    [ -z "$_uk" ] || [ -z "$2" ] || [ "$_uk" = "$2" ] || return 1
+    btrfs inspect-internal subvolid-resolve "$1" / >/dev/null 2>&1
+}
+
+# Is the next start one into another root? Then the default kernel is that
+# root's, and it need not be installed in the one that is running.
+_cur_id="$(findmnt -no OPTIONS / 2>/dev/null | tr ',' '\n' | sed -n 's/^subvolid=//p')"
+_def_id=""
+STAGED=""
+if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
+    _def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
+fi
+if [ -n "$_cur_id" ] && [ -n "$_def_id" ] && [ "$_def_id" != "$_cur_id" ] && [ "$_def_id" != 5 ]; then
+    if staged_rollback_root "$_def_id" >/dev/null; then STAGED=rollback
+    elif staged_undo "$_def_id" "$(maze_boot_kver "$ESP" || true)"; then STAGED=undo
+    fi
+fi
+
 for _k in $KERNELS; do
     if uki_for "$_k" >/dev/null; then
         ok "UKI present: $_k"
@@ -266,6 +312,8 @@ fi
 TARGET="$(maze_boot_kver "$ESP" || true)"
 if [ -z "$TARGET" ]; then
     skip "No default-kernel marker - the boot menu starts the newest kernel"
+elif [ -n "$STAGED" ] && uki_for "$TARGET" >/dev/null; then
+    ok "Default kernel in the boot menu: $TARGET (for the root the next start uses)"
 elif [ ! -f "/usr/lib/modules/$TARGET/vmlinuz" ]; then
     bad "The default kernel is not installed: $TARGET" \
         "Its modules are gone. The machine boots and cannot load a single module." \
@@ -827,31 +875,7 @@ fi
 # mounts a tree with no /usr and the initramfs finds no init. Nothing else in
 # this script would notice, because every signature and every image is fine.
 
-# A default that differs from the running root is expected right after
-# `maze-rollback <n>`: it records the root it left in
-# /.snapshots/.maze-rollback-previous-default (/var/lib/maze/... before
-# maze-snapshots 1.1.0-7). Accept it only when that record
-# names the running root AND the new default is a snapper snapshot that
-# actually contains an init — a stale record must not hide a broken default.
-staged_rollback_root() {  # $1 = default subvolume id; prints its path
-    _rec="$(cat /.snapshots/.maze-rollback-previous-default 2>/dev/null \
-            || cat /var/lib/maze/rollback-previous-default 2>/dev/null)"
-    [ -n "$_rec" ] && [ "$_rec" = "$_cur_id" ] || return 1
-    _path="$(btrfs inspect-internal subvolid-resolve "$1" / 2>/dev/null)"
-    case "$_path" in
-        */.snapshots/*/snapshot|.snapshots/*/snapshot) ;;
-        *) return 1 ;;
-    esac
-    # /.snapshots is the snapshot store (mounted from fstab by maze-snapshots),
-    # so <n>/snapshot under it is the same tree whichever root is running.
-    _n="${_path%/snapshot}"; _n="${_n##*/}"
-    [ -x "/.snapshots/$_n/snapshot/usr/lib/systemd/systemd" ] || return 1
-    printf '%s\n' "$_path"
-}
-
 if [ "$(findmnt -no FSTYPE / 2>/dev/null)" = "btrfs" ] && command -v btrfs >/dev/null 2>&1; then
-    _cur_id="$(findmnt -no OPTIONS / | tr ',' '\n' | sed -n 's/^subvolid=//p')"
-    _def_id="$(btrfs subvolume get-default / 2>/dev/null | awk '{print $2}')"
     # subvol= or subvolid=, as any component of rootflags= (same rule as
     # maze-snapshots >= 1.1.0-9). `rootflags=subvolid=256` pins the root too.
     if grep -qsE '(^|[[:space:]])rootflags=([^[:space:]]*,)?subvol(id)?=' <<CMD
@@ -863,7 +887,9 @@ CMD
         skip "Could not read the btrfs default subvolume"
     elif [ "$_def_id" = "$_cur_id" ]; then
         ok "btrfs default subvolume is the running root ($_cur_id) - rollback works"
-    elif [ "$_def_id" != 5 ] && _staged="$(staged_rollback_root "$_def_id")"; then
+    elif [ "$STAGED" = undo ]; then
+        ok "Undo of a rollback staged: next boot returns to subvolume $_def_id"
+    elif [ "$STAGED" = rollback ] && _staged="$(staged_rollback_root "$_def_id")"; then
         # maze-rollback just moved the default on purpose. Calling that a
         # failure — and printing the set-default that silently cancels it, as
         # this check used to — undoes the rollback the user asked for.
